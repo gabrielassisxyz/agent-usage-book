@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::attribution::account_segment::AccountEvidenceClass;
+use crate::attribution::segment::ClaimResolutionCounts;
 use crate::config::CoverageFloor;
 use crate::coverage::CoverageFraction;
 use crate::domain::attempt::AttemptOutcome;
@@ -136,16 +137,15 @@ pub struct MeterAccount {
     /// Every provider window behind this account's last successful observation,
     /// as the grouped-grid `aub status` renderer needs them: one grid row per
     /// entry, with the window's stored inputs, its report-time burn rate and
-    /// the freshness of the observation it was read from. Empty for `aub now`,
-    /// which does not render a per-window grid, and for a reading with no
-    /// successful observation behind it. The limiting window is *derived* from
+    /// the freshness of the observation it was read from. Empty for a reading
+    /// with no successful observation behind it. The limiting window is *derived* from
     /// this list (`limiting_status_window`), never stored beside it.
     pub windows: Vec<StatusWindow>,
     /// The provider this account is configured under (`anthropic`, `openai`,
     /// ...), the key the grouped-grid `aub status` renderer groups blocks by
     /// and, until an adapter reports `observed_plan`, the plan label it prints
-    /// under the account name. `None` for `aub now` and for reports assembled
-    /// without configuration.
+    /// under the account name. `None` for reports assembled without
+    /// configuration.
     pub provider: Option<String>,
     /// How old the reading's observation was at the report instant, computed
     /// through the same measurement basis the freshness verdict was derived
@@ -394,8 +394,8 @@ impl MeterReadingProvenance {
     }
 }
 
-/// The status projection: the current compact meter picture.
-/// The status projection: the current compact meter picture.
+/// The status projection: the current compact meter picture, optionally joined
+/// with explicit activity evidence for one named session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusReport {
     pub metadata: ReportMetadata,
@@ -403,6 +403,10 @@ pub struct StatusReport {
     pub provenance: ProvenanceGraph,
     /// Whether the projection behind every reading could be read.
     pub projection_state: ProjectionReadState,
+    /// Activity is present only when the caller named a session. Its absence
+    /// distinguishes an ordinary status read from a named session with no
+    /// evidence.
+    pub activity: Option<ActiveActivityState>,
 }
 
 impl StatusReport {
@@ -425,49 +429,12 @@ impl StatusReport {
             accounts,
             provenance,
             projection_state,
+            activity: None,
         }
     }
-}
-
-/// The live meter report for `aub now`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NowReport {
-    pub metadata: ReportMetadata,
-    pub accounts: Vec<MeterAccount>,
-    pub provenance: ProvenanceGraph,
-    /// Explicit marker-backed live account activity (`aub-mgv.5`), separate from
-    /// the meter readings above: a moving meter never substitutes for it.
-    pub activity: ActiveActivityState,
-}
-
-impl NowReport {
-    pub fn new(
-        metadata: ReportMetadata,
-        accounts: Vec<MeterAccount>,
-        readings: Vec<MeterReadingProvenance>,
-    ) -> Self {
-        let provenance = ProvenanceGraph::new(readings.into_iter().map(|reading| {
-            (
-                ReportField::MeterQuotaRemaining {
-                    account: reading.account,
-                },
-                reading.node,
-            )
-        }));
-        Self {
-            metadata,
-            accounts,
-            provenance,
-            activity: ActiveActivityState::NoEvidence,
-        }
-    }
-
-    /// Attaches the composed activity state. A report built without evaluating
-    /// any session (no `--session-id` given) keeps the [`NowReport::new`]
-    /// default of [`ActiveActivityState::NoEvidence`], which is the correct
-    /// disposition rather than an omission: nothing was named to claim.
+    /// Attaches the composed activity state for a named session.
     pub fn with_activity(mut self, activity: ActiveActivityState) -> Self {
-        self.activity = activity;
+        self.activity = Some(activity);
         self
     }
 }
@@ -480,6 +447,12 @@ impl NowReport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpendGroup {
     pub key: LogicalName,
+    /// The printable label the text renderer shows for a model group when its
+    /// rule carries a `name` (`aub-2mrh`). `None` for every other dimension
+    /// and for a model group with no name, in which case the renderer shows
+    /// the key. Never serialized to JSON and never matched by CLI filters:
+    /// both keep the raw key, so a rename cannot desynchronize them.
+    pub display: Option<String>,
     pub usage: UsageVector,
     pub valuation: Option<ValuationOutcome<Usd>>,
     pub provenance: Provenance,
@@ -558,6 +531,7 @@ impl SpendGroup {
     ) -> Self {
         Self {
             key,
+            display: None,
             usage,
             valuation: None,
             provenance,
@@ -568,6 +542,14 @@ impl SpendGroup {
             priced_as: BTreeSet::new(),
             priced_cards: BTreeSet::new(),
         }
+    }
+
+    /// Attaches the printable model label the text renderer shows instead of
+    /// the key (`aub-2mrh`). Only the text renderer reads it: the JSON keeps
+    /// emitting the key and the CLI filters keep matching it.
+    pub fn with_display(mut self, display: impl Into<String>) -> Self {
+        self.display = Some(display.into());
+        self
     }
 
     pub fn with_priced_as(mut self, priced_as: BTreeSet<PricedModelRef>) -> Self {
@@ -733,6 +715,13 @@ pub struct AccountGroupExplain {
     /// The markers that produced the attribution, in a deterministic order. Empty
     /// for the unknown-account group: no marker justified that usage.
     pub markers: Vec<AccountMarkerReference>,
+    /// The ancestor sessions an inherited attribution came from, as
+    /// `source:native` labels in deterministic order. Empty for a direct
+    /// attribution: the markers above belong to the sessions being reported.
+    /// A Codex subagent session with no markers of its own inherits its
+    /// parent's marker timeline (`aub-wvrw`), so its account group names the
+    /// ancestor here and stays distinguishable from a direct row.
+    pub inherited_from: Vec<String>,
 }
 
 /// A stable reference to one persisted account marker and the evidence it carried.
@@ -838,13 +827,39 @@ impl SpendGroupCreditsProvenance {
     }
 }
 
-/// A qualified interval of quota-window percentage-point movement. The calibration
-/// identifier travels with the interval because the same credit subtotal can map to
-/// a different movement under another window or another fitted result.
+/// What produced a window-equivalent figure (`aub-8vpc`).
+///
+/// The two are not interchangeable and the difference is not cosmetic: a
+/// calibration is fitted from observed quota movement, and a rate-card estimate
+/// is an approximation the operator typed with its source. Every surface that
+/// renders a figure matches this to decide whether the figure is labelled
+/// `estimated`, so the label cannot be forgotten by a renderer that only looks
+/// at the interval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowEquivalentBasis {
+    /// A fitted window calibration whose health was current.
+    Calibration(WindowCalibrationId),
+    /// Percent-of-window rate cards, used only because no current calibration
+    /// exists for this provider and window. The row ids are what the `basis`
+    /// object names, so the operator can read the cards the figure came from.
+    RateCardEstimate { rate_card_ids: Vec<i64> },
+}
+
+impl WindowEquivalentBasis {
+    /// Whether a figure built on this basis is a labelled estimate.
+    pub fn is_estimate(&self) -> bool {
+        matches!(self, Self::RateCardEstimate { .. })
+    }
+}
+
+/// A qualified interval of quota-window percentage-point movement. The basis
+/// travels with the interval because the same credit subtotal can map to a
+/// different movement under another window or another fitted result, and
+/// because a figure that does not carry what produced it cannot be labelled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowEquivalentValue {
     pub interval: Interval<PercentagePoints>,
-    pub calibration_id: WindowCalibrationId,
+    pub basis: WindowEquivalentBasis,
     pub coverage: CoverageCompleteness,
     pub quality: EvidenceQuality<PercentagePoints>,
     pub provenance: Provenance,
@@ -895,11 +910,25 @@ impl WindowEquivalentDerivation {
         }
     }
 
-    /// The calibration witness when one was resolved for this result.
+    /// The calibration witness when one was resolved for this result. `None`
+    /// for a refusal and for a rate-card estimate, which has no calibration:
+    /// that absence is what keeps an estimate out of the calibration
+    /// provenance witnesses.
     pub fn calibration_id(&self) -> Option<&WindowCalibrationId> {
         match self {
-            Self::Available(value) => Some(&value.calibration_id),
+            Self::Available(value) => match &value.basis {
+                WindowEquivalentBasis::Calibration(id) => Some(id),
+                WindowEquivalentBasis::RateCardEstimate { .. } => None,
+            },
             Self::Unavailable { .. } => None,
+        }
+    }
+
+    /// Whether this result is a labelled rate-card estimate.
+    pub fn is_estimate(&self) -> bool {
+        match self {
+            Self::Available(value) => value.basis.is_estimate(),
+            Self::Unavailable { .. } => false,
         }
     }
 }
@@ -1346,12 +1375,45 @@ impl SharePpm {
 /// of the same name, and deliberately so: the store owns what happened against the
 /// tracker connection, this owns what is reported, and presentation may only see
 /// the second. [`IngestReport`] carries the same split for the same reason.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+///
+/// The four counts are the run's totals across the trackers that ingested;
+/// [`TaskIngestTrackerReport`] carries the per-tracker detail the same run
+/// reported (`aub-y5q9`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TaskIngestReport {
     pub events_inserted: u64,
     pub events_already_present: u64,
     pub quarantines_inserted: u64,
     pub quarantines_already_present: u64,
+    /// One entry per configured tracker, in the file's own order.
+    pub trackers: Vec<TaskIngestTrackerReport>,
+}
+
+/// One configured tracker's outcome in a `aub task ingest` run, as the
+/// renderer sees it (`aub-y5q9`). The two variants are exhaustive so a
+/// renderer must match both: a tracker whose database could not be read
+/// carries its reason and no counts, never zeros that read as a measurement
+/// of nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskIngestTrackerOutcome {
+    Ingested {
+        events_inserted: u64,
+        events_already_present: u64,
+        quarantines_inserted: u64,
+        quarantines_already_present: u64,
+    },
+    /// Why nothing was read from this tracker: the open failure, the read
+    /// failure or the write failure the store reported, rendered verbatim.
+    Failed(String),
+}
+
+/// One configured tracker's outcome in a `aub task ingest` run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskIngestTrackerReport {
+    /// The tracker's configured source name, the namespace its events land
+    /// under.
+    pub name: String,
+    pub outcome: TaskIngestTrackerOutcome,
 }
 
 /// One session's contribution to a task's total usage, for `aub task
@@ -1386,6 +1448,14 @@ pub struct TaskReport {
     pub usage: UsageVector,
     pub credits: Derivation<Credits>,
     pub sessions: Vec<TaskSessionUsage>,
+    /// How many of the tracker's claim and release boundaries failed to bind
+    /// to a session, split by reason. A boundary that binds governs only the
+    /// session that made it; one that does not joins a fallback timeline
+    /// applied wherever no session-scoped claim covers the instant. The two
+    /// counts are on the report because the difference between an attribution
+    /// built from bound claims and one riding on the fallback is invisible in
+    /// the totals themselves.
+    pub claim_resolution: ClaimResolutionCounts,
     pub provenance: ProvenanceGraph,
 }
 
@@ -1398,6 +1468,7 @@ impl TaskReport {
         usage: UsageVector,
         credits: Derivation<Credits>,
         sessions: Vec<TaskSessionUsage>,
+        claim_resolution: ClaimResolutionCounts,
         usage_node: ProvenanceNode,
         credits_node: ProvenanceNode,
     ) -> Self {
@@ -1422,6 +1493,7 @@ impl TaskReport {
             usage,
             credits,
             sessions,
+            claim_resolution,
             provenance,
         }
     }
@@ -1679,7 +1751,6 @@ mod tests {
 
     carries_metadata!(
         StatusReport,
-        NowReport,
         SpendReport,
         CoverageReport,
         SampleReport,
@@ -1716,17 +1787,6 @@ mod tests {
                 )) as Box<dyn CarriesMetadata>,
             ),
             (
-                "now",
-                Box::new(NowReport::new(
-                    m.clone(),
-                    vec![account.clone()],
-                    vec![MeterReadingProvenance::new(
-                        LogicalName::new("work-a"),
-                        node(),
-                    )],
-                )),
-            ),
-            (
                 "spend",
                 Box::new(SpendReport::new(
                     m.clone(),
@@ -1759,6 +1819,7 @@ mod tests {
                         provenance: crate::evidence::Provenance::new([]),
                     },
                     vec![],
+                    ClaimResolutionCounts::default(),
                     node(),
                     node(),
                 )),
@@ -1812,7 +1873,7 @@ mod tests {
     #[test]
     fn every_report_model_carries_the_metadata() {
         let models = every_model(metadata());
-        assert_eq!(models.len(), 12, "every command must have a report model");
+        assert_eq!(models.len(), 11, "every command must have a report model");
 
         for (command, model) in &models {
             let carried = model.metadata();
@@ -1979,14 +2040,6 @@ mod tests {
             )],
             crate::report::ProjectionReadState::Read,
         );
-        let now = NowReport::new(
-            m.clone(),
-            vec![account.clone()],
-            vec![MeterReadingProvenance::new(
-                LogicalName::new("work-a"),
-                node(),
-            )],
-        );
         let spend = SpendReport::new(
             m.clone(),
             day(),
@@ -2042,6 +2095,7 @@ mod tests {
                 provenance: crate::evidence::Provenance::new([]),
             },
             vec![],
+            ClaimResolutionCounts::default(),
             node(),
             node(),
         );
@@ -2093,7 +2147,6 @@ mod tests {
             match field {
                 ReportField::MeterQuotaRemaining { account } => {
                     assert!(status.provenance.resolve(field).is_some(), "{account:?}");
-                    assert!(now.provenance.resolve(field).is_some(), "{account:?}");
                 }
                 ReportField::SpendGroupTokens { key }
                 | ReportField::SpendGroupCredits { key }

@@ -1,6 +1,7 @@
 //! The `aub task` JSON contract tests (`aub-eu7.4`): each of the three
 //! subcommands' documents validates against its own versioned envelope.
 
+use agent_usage_book::attribution::segment::ClaimResolutionCounts;
 use agent_usage_book::attribution::{TaskIdentityState, TaskKind, TaskKindOrigin};
 use agent_usage_book::domain::credits::Credits;
 use agent_usage_book::domain::ids::TaskId as DomainTaskId;
@@ -22,7 +23,8 @@ use agent_usage_book::presentation::render::ExplainMode;
 use agent_usage_book::report::provenance::{ProvenanceNode, ValueArithmetic};
 use agent_usage_book::report::{
     IngestionGeneration, LedgerGeneration, ReportMetadata, SharePpm, TaskIdentityRow,
-    TaskIngestReport, TaskOverheadBucket, TaskOverheadReport, TaskReport, TaskSessionUsage,
+    TaskIngestReport, TaskIngestTrackerOutcome, TaskIngestTrackerReport, TaskOverheadBucket,
+    TaskOverheadReport, TaskReport, TaskSessionUsage,
 };
 
 fn run() -> RunId {
@@ -89,6 +91,13 @@ fn every_task_kind_state_serializes_distinctly_and_validates() {
                 difficulty_state: TaskIdentityState::Unknown,
                 difficulty: None,
                 difficulty_evidence: String::new(),
+                verify_state: TaskIdentityState::Unknown,
+                verify: None,
+                verify_evidence: String::new(),
+                spec_state: TaskIdentityState::Unknown,
+                spec: None,
+                spec_evidence: String::new(),
+                routing_critical: false,
             }),
             "resolved",
         ),
@@ -109,6 +118,13 @@ fn every_task_kind_state_serializes_distinctly_and_validates() {
                 difficulty_state: TaskIdentityState::Unknown,
                 difficulty: None,
                 difficulty_evidence: String::new(),
+                verify_state: TaskIdentityState::Unknown,
+                verify: None,
+                verify_evidence: String::new(),
+                spec_state: TaskIdentityState::Unknown,
+                spec: None,
+                spec_evidence: String::new(),
+                routing_critical: false,
             }),
             "conflict",
         ),
@@ -130,6 +146,7 @@ fn every_task_kind_state_serializes_distinctly_and_validates() {
                 run: Some(NativeRunId::new("run-1")),
                 usage: usage(7),
             }],
+            ClaimResolutionCounts::default(),
             node(),
             node(),
         );
@@ -172,6 +189,7 @@ fn an_available_credit_derivation_validates_too() {
         usage(7),
         credits,
         vec![],
+        ClaimResolutionCounts::default(),
         node(),
         node(),
     );
@@ -197,6 +215,7 @@ fn task_report_explain_attaches_and_still_validates() {
         )
         .unwrap(),
         vec![],
+        ClaimResolutionCounts::default(),
         node(),
         node(),
     );
@@ -262,7 +281,8 @@ fn an_unexpected_key_is_refused() {
 }
 
 /// `aub task ingest`'s document reports the same four counts the text
-/// rendering does, and validates.
+/// rendering does, and validates. With no per-tracker detail the totals are
+/// the document's whole story, which is the single-tracker shape.
 #[test]
 fn task_ingest_document_validates() {
     let summary = TaskIngestReport {
@@ -270,6 +290,15 @@ fn task_ingest_document_validates() {
         events_already_present: 1,
         quarantines_inserted: 1,
         quarantines_already_present: 0,
+        trackers: vec![TaskIngestTrackerReport {
+            name: "beads-a".to_string(),
+            outcome: TaskIngestTrackerOutcome::Ingested {
+                events_inserted: 3,
+                events_already_present: 1,
+                quarantines_inserted: 1,
+                quarantines_already_present: 0,
+            },
+        }],
     };
     let document = task_ingest_json(&summary, run(), metadata());
     validate_task_ingest_json(&document).expect("the task ingest document must validate");
@@ -279,4 +308,169 @@ fn task_ingest_document_validates() {
     assert_eq!(parsed["events_already_present"], 1);
     assert_eq!(parsed["quarantines_inserted"], 1);
     assert_eq!(parsed["quarantines_already_present"], 0);
+}
+
+/// One entry per configured tracker, each naming the source its counts came
+/// from (`aub-y5q9`). Two trackers' entries carry their own counts, so a
+/// conflation of one tracker's events with the other's is visible in the
+/// document rather than only in the totals.
+#[test]
+fn task_ingest_document_reports_one_entry_per_tracker() {
+    let summary = TaskIngestReport {
+        events_inserted: 5,
+        events_already_present: 2,
+        quarantines_inserted: 0,
+        quarantines_already_present: 1,
+        trackers: vec![
+            TaskIngestTrackerReport {
+                name: "agent-usage-book".to_string(),
+                outcome: TaskIngestTrackerOutcome::Ingested {
+                    events_inserted: 3,
+                    events_already_present: 2,
+                    quarantines_inserted: 0,
+                    quarantines_already_present: 0,
+                },
+            },
+            TaskIngestTrackerReport {
+                name: "kernl".to_string(),
+                outcome: TaskIngestTrackerOutcome::Ingested {
+                    events_inserted: 2,
+                    events_already_present: 0,
+                    quarantines_inserted: 0,
+                    quarantines_already_present: 1,
+                },
+            },
+        ],
+    };
+    let document = task_ingest_json(&summary, run(), metadata());
+    validate_task_ingest_json(&document).expect("the task ingest document must validate");
+    let parsed: serde_json::Value = serde_json::from_str(&document).unwrap();
+    let trackers = parsed["trackers"].as_array().unwrap();
+    assert_eq!(trackers.len(), 2);
+    assert_eq!(trackers[0]["name"], "agent-usage-book");
+    assert_eq!(trackers[0]["events_inserted"], 3);
+    assert_eq!(trackers[0]["events_already_present"], 2);
+    assert_eq!(trackers[1]["name"], "kernl");
+    assert_eq!(trackers[1]["quarantines_already_present"], 1);
+    assert_eq!(parsed["events_inserted"], 5);
+}
+
+/// A failed tracker carries its error and no counts: an entry that rendered
+/// the four counts as zeros beside an error would print a measurement of
+/// nothing next to the reason nothing was measured.
+#[test]
+fn a_failed_tracker_entry_carries_an_error_and_no_counts() {
+    let summary = TaskIngestReport {
+        events_inserted: 2,
+        events_already_present: 0,
+        quarantines_inserted: 0,
+        quarantines_already_present: 0,
+        trackers: vec![
+            TaskIngestTrackerReport {
+                name: "agent-usage-book".to_string(),
+                outcome: TaskIngestTrackerOutcome::Ingested {
+                    events_inserted: 2,
+                    events_already_present: 0,
+                    quarantines_inserted: 0,
+                    quarantines_already_present: 0,
+                },
+            },
+            TaskIngestTrackerReport {
+                name: "kernl".to_string(),
+                outcome: TaskIngestTrackerOutcome::Failed(
+                    "cannot open database \"/home/u/.beads/beads.db\"".to_string(),
+                ),
+            },
+        ],
+    };
+    let document = task_ingest_json(&summary, run(), metadata());
+    validate_task_ingest_json(&document).expect("the task ingest document must validate");
+    let parsed: serde_json::Value = serde_json::from_str(&document).unwrap();
+    let trackers = parsed["trackers"].as_array().unwrap();
+    assert_eq!(trackers[1]["name"], "kernl");
+    assert!(trackers[1]["error"].is_string());
+    assert!(trackers[1].get("events_inserted").is_none());
+}
+
+/// The negative a validator without the exclusivity rule would miss: an
+/// entry holding both an error and counts is not a document this command
+/// produces, so the contract refuses it rather than leaving the reader to
+/// guess which half is true.
+#[test]
+fn a_tracker_entry_holding_both_an_error_and_counts_is_refused() {
+    let summary = TaskIngestReport {
+        events_inserted: 2,
+        events_already_present: 0,
+        quarantines_inserted: 0,
+        quarantines_already_present: 0,
+        trackers: vec![TaskIngestTrackerReport {
+            name: "agent-usage-book".to_string(),
+            outcome: TaskIngestTrackerOutcome::Ingested {
+                events_inserted: 2,
+                events_already_present: 0,
+                quarantines_inserted: 0,
+                quarantines_already_present: 0,
+            },
+        }],
+    };
+    let document = task_ingest_json(&summary, run(), metadata());
+    // Splice an `error` into the one ingested entry: a shape the builder
+    // cannot produce, refused by the validator.
+    let spliced = document.replace(
+        "\"name\":\"agent-usage-book\",\"events_inserted\":2",
+        "\"error\":\"x\",\"name\":\"agent-usage-book\",\"events_inserted\":2",
+    );
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&spliced).is_ok(),
+        "the splice must stay parseable: {document}"
+    );
+    assert!(validate_task_ingest_json(&spliced).is_err());
+    assert!(validate_task_ingest_json(&document).is_ok());
+}
+
+/// The unresolved and ambiguous claim counts reach the document, under their
+/// own keys and as numbers. The planted negative is the second report: the
+/// same shape with different counts must serialize differently, so the keys
+/// cannot be constants the renderer prints regardless of the report.
+#[test]
+fn the_task_report_document_carries_the_claim_resolution_counts() {
+    let report_with = |counts: ClaimResolutionCounts| {
+        TaskReport::new(
+            metadata(),
+            LogicalName::new("beads-a:aub-1"),
+            None,
+            usage(7),
+            Derivation::unavailable(
+                [RequiredFact::new("active cost model")],
+                Provenance::new(["cost-model:unavailable".to_string()]),
+            )
+            .unwrap(),
+            vec![],
+            counts,
+            node(),
+            node(),
+        )
+    };
+
+    let document = task_report_json_with_explain(
+        &report_with(ClaimResolutionCounts {
+            unresolved: 4,
+            ambiguous: 2,
+        }),
+        run(),
+        ExplainMode::Off,
+    );
+    validate_task_report_json(&document).expect("the counted document must validate");
+    let parsed: serde_json::Value = serde_json::from_str(&document).unwrap();
+    assert_eq!(parsed["unresolved_claims"], 4);
+    assert_eq!(parsed["ambiguous_claims"], 2);
+
+    let none = task_report_json_with_explain(
+        &report_with(ClaimResolutionCounts::default()),
+        run(),
+        ExplainMode::Off,
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&none).unwrap();
+    assert_eq!(parsed["unresolved_claims"], 0);
+    assert_eq!(parsed["ambiguous_claims"], 0);
 }

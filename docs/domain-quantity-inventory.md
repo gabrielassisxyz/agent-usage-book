@@ -74,6 +74,7 @@ own "construction outside the boundary" compile-fail case.
 | --- | --- | --- |
 | `CreditsPerToken` | `credits.rs` | `credits_per_token_construction_outside_boundary.rs` |
 | `CreditsPerPercentagePoint` | `credits.rs` | `credits_per_percentage_point_construction_outside_boundary.rs` (aub-rif.2) |
+| `PointsPerMillionTokens` | `quota.rs` | `points_per_million_tokens_construction_outside_boundary.rs` (aub-8vpc) |
 
 ## Excluded categories
 
@@ -86,6 +87,10 @@ quantity, documented here with its reason for exclusion:
 - `TokenClass` (`rate_card.rs`): tag enum selecting which token stream a rate prices, not a measured quantity.
 - `BillingBasis` (`rate_card.rs`): tag enum selecting the unit a rate is quoted against.
 - `CurrencyCode` (`rate_card.rs`): runtime currency marker enum a rate card carries as imported data; converting into a typed `Money<C>` is a named valuation function (aub-wyu.2), never a cast.
+- `RateUnit` (`rate_card.rs`): tag enum naming the non-monetary unit a percent-of-window rate is counted in (aub-8vpc); today only percentage points of a window.
+- `RateDenomination` (`rate_card.rs`): tag enum stating what a card's rate is counted in, a `CurrencyCode` or a `RateUnit`, so a rate that is not money never decodes as money (aub-8vpc).
+- `QuotaWindowKind` (`rate_card.rs`): tag enum naming the quota window a percent-of-window card states a movement of (`five_hour`, `seven_day`), not a quantity.
+- `CardQuality` (`rate_card.rs`): tag enum for the quality a card declares; only `estimate` exists, which is what labels every figure derived from such a card.
 - `ReviewDuePolicy` (`rate_card.rs`): review-due policy tag for temporal reference data, a date or its recorded absence; replaces the freshness enum where authentication is nonsensical (PLAN.md section 25.3).
 - `RateCardParseError` (`rate_card.rs`): error enum for rate value parse failures.
 - `IntervalError` (`interval.rs`): error enum for interval construction failures.
@@ -120,6 +125,12 @@ quantity, documented here with its reason for exclusion:
 - `WindowPresenceChange`: tag enum recording whether a window identity appeared in or disappeared from the current observation relative to the previous one, an input to `classify_window_set_change`, not a measured quantity.
 - `WindowReading`: a composite input to `classify_window_transition` grouping one window's already-typed used fraction, reset state and measurement instant for one observation; a grouping of other quantities' outputs, not itself a validated quantity with a smart constructor of its own.
 
+### Per-account selection signal (`selection.rs`)
+- `SelectionWindow`: the formula's view of one window grouping its stored used fraction, reset state and nominal duration with the report-time burn; a composite input built by `SelectionWindow::new` or `SelectionWindow::from_meter`, not a validated quantity of its own (`aub-vkv7`).
+- `Runway`: tag enum with exactly four outcomes (through reset, projected exhaustion, exhausted now, unknown), not a measured quantity. It has no `Default` and no free-standing formatting trait; `as_str` is an inherent method for the stable JSON spelling.
+- `Confidence`: tag enum with exactly two outcomes (early, established), not a measured quantity; `as_str` is the stable JSON spelling, not a formatting trait.
+- `Selection`: the composite output grouping the spend scalar with the runway, usable seconds and confidence that qualify it; a grouping of the derivation's outputs, not a validated quantity with a smart constructor of its own.
+
 ### Authoritative surface comparison (`authoritative_comparison.rs`)
 - `AuthoritativeComparisonVerdict`: tag enum with exactly two outcomes (agrees within granularity, unresolved mismatch), not a measured quantity. It has no `Default` and no free-standing formatting trait; `as_str` is an inherent method for the stable database spelling.
 - `DocumentedGranularity`: a thin newtype over `QuotaFractionPpm` carrying the smallest difference the provider's authoritative surface is able to express. Private representation, a public smart constructor, no `Default`, no `Display`. It delegates its numeric bound to `QuotaFractionPpm`, so it has no dedicated compile-fail fixture of its own.
@@ -130,3 +141,4 @@ quantity, documented here with its reason for exclusion:
 - `RateCard`: a persisted rate card, the storage row identity plus import stamp plus draft; composite record, not a quantity.
 - `Schedule`: the time-of-day window inside which a rate card applies, an ISO weekday set plus a half-open UTC minute window with a validated constructor; a window descriptor, not a quantity.
 - `HoursParseError`: error enum for schedule window parse failures.
+- `WindowEstimate`: the window, unit and declared quality a percent-of-window card carries together (aub-8vpc); a descriptor grouping three tags, not a quantity.

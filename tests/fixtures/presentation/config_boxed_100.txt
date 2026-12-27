@@ -2,8 +2,11 @@
 │                                                                                                  │
 │  accounts                                                                                        │
 │    work-primary    provider-a  file:/tmp/aub-golden/creds-primary.json                     file  │
-│    work-secondary  provider-b  env:AUB_GOLDEN_TOKEN                                        file  │
+│      opencode_workspace wrk_golden                                                               │
+│      plan_tier max-20x                                                                           │
+│    work-secondary  codex       env:AUB_GOLDEN_TOKEN                                        file  │
 │      exclusivity_policy permit_passive                                                           │
+│      codex_home /tmp/aub-golden/codex-home                                                       │
 │                                                                                                  │
 │  adapter_semantics                                                                               │
 │    max_comparison_age       30d                                                         default  │
@@ -25,6 +28,10 @@
 │    keep_weekly              4                                                           default  │
 │    keep_yearly              2                                                           default  │
 │    review_after             36h                                                            file  │
+│    scheduled                true                                                        default  │
+│                                                                                                  │
+│  calibration                                                                                     │
+│    review_after             30d                                                         default  │
 │                                                                                                  │
 │  can_run                                                                                         │
 │    ample_margin_multiple    2                                                           default  │
@@ -40,6 +47,9 @@
 │                                                                                                  │
 │  drill                                                                                           │
 │    max_age                  30d                                                         default  │
+│                                                                                                  │
+│  export                                                                                          │
+│    clipboard_command        wl-copy                                                     default  │
 │                                                                                                  │
 │  freshness                                                                                       │
 │    meter                    12m                                                         default  │
@@ -57,7 +67,7 @@
 │    auth_backoff_cap         6h                                                          default  │
 │    auth_backoff_threshold   3                                                           default  │
 │    busy_timeout             10s                                                         default  │
-│    command_budget           8s                                                          default  │
+│    command_budget           30s                                                         default  │
 │    default_interval         5m                                                          default  │
 │    max_concurrent_requests  2                                                           default  │
 │    request_timeout          5s                                                          default  │

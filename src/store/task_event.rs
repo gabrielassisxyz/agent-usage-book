@@ -6,12 +6,14 @@
 
 use rusqlite::params;
 
-use crate::attribution::segment::ClaimBoundary;
+use crate::attribution::segment::{
+    ClaimBoundary, ClaimResolutionCounts, ClaimSessionResolution, resolve_claim_session,
+};
 use crate::attribution::{
     TaskEvent, TaskEventKind, TaskEventQuarantine, TrackerEventReader, TrackerEventRecord,
     normalize_tracker_event,
 };
-use crate::domain::ids::{NativeTaskId, SourceNamespace, TaskId};
+use crate::domain::ids::{NativeTaskId, SessionId, SourceNamespace, TaskId};
 use crate::domain::time::{MonotonicDuration, UtcTimestamp};
 use crate::error::Error;
 use crate::store::connection::{self, AccessMode, PragmaPolicy};
@@ -126,6 +128,69 @@ pub fn open_tracker_database(path: &std::path::Path) -> Result<rusqlite::Connect
     )
 }
 
+/// Whether an already-open tracker database carries this native bead id, in
+/// its `issues` table or its `events` table. Every query failure means "not
+/// found here" rather than an error: bead-id resolution reports the miss, it
+/// never fails the command, and a tracker whose schema holds neither table
+/// simply never matches.
+pub fn tracker_contains_bead(tracker_conn: &rusqlite::Connection, native: &str) -> bool {
+    for query in [
+        "SELECT 1 FROM issues WHERE id = ?1 LIMIT 1",
+        "SELECT 1 FROM events WHERE issue_id = ?1 LIMIT 1",
+    ] {
+        if let Ok(mut statement) = tracker_conn.prepare(query)
+            && statement.query_row([native], |_| Ok(())).is_ok()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Builds a minimal beads-tracker database at `dest` for tests: an `issues`
+/// table and an `events` table holding exactly the given native ids, each
+/// with one claim event. `#[cfg(test)]`: production never writes a tracker
+/// database, it only reads one.
+#[cfg(test)]
+pub(crate) fn create_tracker_fixture(
+    dest: &std::path::Path,
+    natives: &[&str],
+) -> Result<(), Error> {
+    let conn = connection::open(
+        dest,
+        AccessMode::ReadWrite,
+        &PragmaPolicy {
+            busy_timeout: MonotonicDuration::from_millis(100),
+        },
+    )?;
+    conn.execute_batch(
+        "CREATE TABLE issues (id TEXT PRIMARY KEY, issue_type TEXT NOT NULL DEFAULT 'task');
+         CREATE TABLE events (id INTEGER PRIMARY KEY, issue_id TEXT NOT NULL, event_type TEXT NOT NULL, actor TEXT, old_value TEXT, new_value TEXT, created_at TEXT NOT NULL);",
+    )
+    .map_err(|error| Error::Store(format!("cannot create tracker fixture: {error}")))?;
+    for (index, native) in natives.iter().enumerate() {
+        conn.execute("INSERT INTO issues (id) VALUES (?1)", [native])
+            .map_err(|error| Error::Store(format!("cannot seed tracker fixture: {error}")))?;
+        conn.execute(
+            "INSERT INTO events (id, issue_id, event_type, actor, old_value, new_value, created_at)
+             VALUES (?1, ?2, 'status_changed', 'agent-1', 'open', 'in_progress', '2026-08-25T10:00:00Z')",
+            params![(index * 2 + 1) as i64, native],
+        )
+        .map_err(|error| Error::Store(format!("cannot seed tracker fixture: {error}")))?;
+    }
+    Ok(())
+}
+
+/// Every boundary one scan read, and what the scan made of the actors behind
+/// them. The counts travel with the boundaries because they are two views of
+/// one pass: recomputing them anywhere else would mean resolving every actor
+/// twice and risking the two answers drifting apart.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TaskBoundaryScan {
+    pub boundaries: Vec<ClaimBoundary>,
+    pub resolution: ClaimResolutionCounts,
+}
+
 /// Reads every durably ingested claim/release boundary, tracker-wide and
 /// ordered by occurrence, for the segmentation engine in
 /// [`crate::attribution::segment`]. A tracker event whose kind normalized to
@@ -134,10 +199,29 @@ pub fn open_tracker_database(path: &std::path::Path) -> Result<rusqlite::Connect
 /// in the segmentation engine: `segment::build_intervals` already documents
 /// that it ignores `Unknown` boundaries, and filtering here means a caller
 /// never constructs one only to have it silently ignored two layers down.
-pub fn read_boundaries(connection: &rusqlite::Connection) -> Result<Vec<ClaimBoundary>, Error> {
+///
+/// Each boundary's stored `agent_association` is resolved against the
+/// ledger's own session table here, at read time, by
+/// [`resolve_claim_session`]. Nothing about the resolution is persisted: the
+/// actor string and the session rows are both immutable inputs, so two reads
+/// of an unchanged ledger produce the same binding, and a session ingested
+/// later starts binding claims that were already on disk without any
+/// rewrite. The counts it returns are over every boundary row, claim and
+/// release alike, since a release that binds to no session governs the
+/// fallback timeline exactly as an unbound claim does.
+pub fn read_boundaries(connection: &rusqlite::Connection) -> Result<TaskBoundaryScan, Error> {
+    let known: Vec<SessionId> = crate::store::session::load_all_sessions(connection)?
+        .into_iter()
+        .map(|session| {
+            SessionId::new(
+                session.source().clone(),
+                session.native_session_id().clone(),
+            )
+        })
+        .collect();
     let mut statement = connection
         .prepare(
-            "SELECT task_source, task_native, occurred_at, event_kind \
+            "SELECT task_source, task_native, occurred_at, event_kind, agent_association \
              FROM task_event WHERE event_kind IN ('claim', 'release') \
              ORDER BY occurred_at",
         )
@@ -149,12 +233,13 @@ pub fn read_boundaries(connection: &rusqlite::Connection) -> Result<Vec<ClaimBou
                 row.get::<_, String>(1)?,
                 row.get::<_, i64>(2)?,
                 row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
             ))
         })
         .map_err(|error| Error::Store(format!("cannot query task boundaries: {error}")))?;
-    let mut boundaries = Vec::new();
+    let mut scan = TaskBoundaryScan::default();
     for row in rows {
-        let (task_source, task_native, occurred_at, event_kind) =
+        let (task_source, task_native, occurred_at, event_kind, agent_association) =
             row.map_err(|error| Error::Store(format!("cannot read task boundary row: {error}")))?;
         let kind = match event_kind.as_str() {
             "claim" => TaskEventKind::Claim,
@@ -165,16 +250,23 @@ pub fn read_boundaries(connection: &rusqlite::Connection) -> Result<Vec<ClaimBou
                 )));
             }
         };
-        boundaries.push(ClaimBoundary {
+        let resolution = resolve_claim_session(agent_association.as_deref(), &known);
+        scan.resolution.tally(&resolution);
+        scan.boundaries.push(ClaimBoundary {
             task_id: TaskId::new(
                 SourceNamespace::new(task_source),
                 NativeTaskId::new(task_native),
             ),
             occurred_at: UtcTimestamp::from_unix_nanos(occurred_at),
             kind,
+            agent_association,
+            session: match resolution {
+                ClaimSessionResolution::Session(session) => Some(session),
+                ClaimSessionResolution::Unresolved | ClaimSessionResolution::Ambiguous => None,
+            },
         });
     }
-    Ok(boundaries)
+    Ok(scan)
 }
 
 fn insert_event(connection: &rusqlite::Connection, event: &TaskEvent) -> Result<bool, Error> {
@@ -371,6 +463,85 @@ mod tests {
         assert_eq!(count, 2);
     }
 
+    /// Two trackers whose `events.id` sequences both start at 1 and which
+    /// both carry a native id the other also has (`aub-y5q9`). Each ingests
+    /// under its own configured name, so all four events land and the two
+    /// identities stay distinct. The negative lives in the same test: the
+    /// same records ingested under one shared name collide on
+    /// `(tracker_source, tracker_event_id)`, the second tracker's rows are
+    /// silently dropped, and the row-count difference is the failure this
+    /// bead's per-tracker names exist to prevent.
+    #[test]
+    fn colliding_event_ids_from_two_trackers_ingest_distinct_rows_under_their_own_names() {
+        let fixture = || {
+            FixtureReader(vec![
+                record(
+                    1,
+                    "aub-1",
+                    "status_changed",
+                    Some("open"),
+                    Some("in_progress"),
+                    "2026-08-31T19:11:34Z",
+                ),
+                record(
+                    2,
+                    "aub-1",
+                    "status_changed",
+                    Some("in_progress"),
+                    Some("closed"),
+                    "2026-08-31T19:12:34Z",
+                ),
+            ])
+        };
+
+        let (_scratch, connection) = fixture_connection();
+        let first = ingest(
+            &connection,
+            SourceNamespace::new("agent-usage-book"),
+            &fixture(),
+        )
+        .unwrap();
+        let second = ingest(&connection, SourceNamespace::new("kernl"), &fixture()).unwrap();
+        assert_eq!(first.events_inserted, 2);
+        assert_eq!(second.events_inserted, 2);
+
+        let total: i64 = connection
+            .query_row("SELECT COUNT(*) FROM task_event", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(total, 4);
+        let identities: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM task_event WHERE task_source = 'agent-usage-book'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(identities, 2);
+        let second_identities: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM task_event WHERE task_source = 'kernl'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(second_identities, 2);
+
+        // The same fixture under one shared name: the second tracker's event
+        // ids collide on `(tracker_source, tracker_event_id)` and are dropped
+        // by `ON CONFLICT DO NOTHING`, so half the history is missing. The
+        // difference from the per-name case above is the assertion.
+        let (_shared_scratch, shared) = fixture_connection();
+        ingest(&shared, SourceNamespace::new("beads"), &fixture()).unwrap();
+        let collided = ingest(&shared, SourceNamespace::new("beads"), &fixture()).unwrap();
+        assert_eq!(collided.events_inserted, 0);
+        assert_eq!(collided.events_already_present, 2);
+        let shared_total: i64 = shared
+            .query_row("SELECT COUNT(*) FROM task_event", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(shared_total, 2);
+        assert_ne!(shared_total, total);
+    }
+
     #[test]
     fn the_tracker_reader_interface_exposes_reads_only() {
         fn accepts_reader(_: &dyn TrackerEventReader) {}
@@ -463,7 +634,7 @@ mod tests {
         ]);
         ingest(&connection, SourceNamespace::new("beads-a"), &reader).unwrap();
 
-        let boundaries = read_boundaries(&connection).unwrap();
+        let boundaries = read_boundaries(&connection).unwrap().boundaries;
 
         // The planted negative: a naive reader that forgot the `event_kind`
         // filter would return three rows, including the `commented` event
@@ -480,5 +651,117 @@ mod tests {
             UtcTimestamp::parse_rfc3339("2026-08-31T19:20:00Z").unwrap()
         );
         assert_eq!(boundaries[0].task_id.native().as_str(), "aub-1");
+        // The actor the tracker recorded travels with the boundary: without
+        // it there is nothing to resolve a session from two layers up.
+        assert_eq!(boundaries[0].agent_association.as_deref(), Some("agent-1"));
+    }
+
+    fn seed_session(connection: &rusqlite::Connection, native: &str) {
+        crate::store::session::insert_session(
+            connection,
+            &crate::store::session::NewSession {
+                source: SourceNamespace::new("claude-code"),
+                native_session_id: crate::domain::ids::NativeSessionId::new(native),
+                start: UtcTimestamp::from_unix_nanos(0),
+                end: None,
+                project_key: crate::sessions::ProjectKey::new("project-a"),
+                repository_key: crate::sessions::RepositoryKey::new("repository-a"),
+                working_directory: None,
+                parent_native_session_id: None,
+                run_id: None,
+            },
+        )
+        .unwrap();
+    }
+
+    fn claim_by(upstream_id: i64, actor: &str, occurred_at: &str) -> TrackerEventRecord {
+        TrackerEventRecord {
+            upstream_id,
+            task_native: "aub-1".into(),
+            event_type: "status_changed".into(),
+            old_value: Some("open".into()),
+            new_value: Some("in_progress".into()),
+            occurred_at: occurred_at.into(),
+            actor: Some(actor.into()),
+        }
+    }
+
+    #[test]
+    fn a_boundary_binds_to_the_session_its_actor_names() {
+        let (_scratch, connection) = fixture_connection();
+        seed_session(&connection, "c4ba2d16-8f0c-4a11-9d2e-000000000001");
+        ingest(
+            &connection,
+            SourceNamespace::new("beads-a"),
+            &FixtureReader(vec![claim_by(
+                1,
+                "drive-beads-c4ba2d16",
+                "2026-08-31T19:20:00Z",
+            )]),
+        )
+        .unwrap();
+
+        let scan = read_boundaries(&connection).unwrap();
+
+        assert_eq!(
+            scan.boundaries[0]
+                .session
+                .as_ref()
+                .map(|session| session.native().as_str().to_string()),
+            Some("c4ba2d16-8f0c-4a11-9d2e-000000000001".to_string())
+        );
+        assert_eq!(scan.resolution, ClaimResolutionCounts::default());
+    }
+
+    /// Criterion 4: a fragment fitting two sessions binds to neither and is
+    /// counted as ambiguous, with the exact count asserted. The unresolved
+    /// count stays at its own value so the two are not one bucket wearing two
+    /// names.
+    #[test]
+    fn an_actor_fitting_two_sessions_binds_to_neither_and_is_counted() {
+        let (_scratch, connection) = fixture_connection();
+        seed_session(&connection, "eb1b1539-aaaa-4a11-9d2e-000000000001");
+        seed_session(&connection, "eb1b1539-bbbb-4a11-9d2e-000000000002");
+        ingest(
+            &connection,
+            SourceNamespace::new("beads-a"),
+            &FixtureReader(vec![
+                claim_by(1, "implementer-eb1b1539", "2026-08-31T19:20:00Z"),
+                claim_by(2, "gabriel", "2026-08-31T19:30:00Z"),
+            ]),
+        )
+        .unwrap();
+
+        let scan = read_boundaries(&connection).unwrap();
+
+        assert_eq!(scan.boundaries.len(), 2);
+        assert!(
+            scan.boundaries
+                .iter()
+                .all(|boundary| boundary.session.is_none()),
+            "neither an ambiguous nor a session-less actor may bind to a session"
+        );
+        assert_eq!(scan.resolution.ambiguous, 1);
+        assert_eq!(scan.resolution.unresolved, 1);
+    }
+
+    /// Criterion 6, at the layer that could break it: the binding is derived
+    /// from immutable rows at read time, so a second ingest of the same
+    /// tracker leaves the scan byte-identical.
+    #[test]
+    fn a_second_ingest_of_the_same_tracker_leaves_the_scan_identical() {
+        let (_scratch, connection) = fixture_connection();
+        seed_session(&connection, "c4ba2d16-8f0c-4a11-9d2e-000000000001");
+        let reader = FixtureReader(vec![
+            claim_by(1, "drive-beads-c4ba2d16", "2026-08-31T19:20:00Z"),
+            claim_by(2, "gabriel", "2026-08-31T19:30:00Z"),
+        ]);
+        ingest(&connection, SourceNamespace::new("beads-a"), &reader).unwrap();
+        let first = read_boundaries(&connection).unwrap();
+
+        ingest(&connection, SourceNamespace::new("beads-a"), &reader).unwrap();
+        let second = read_boundaries(&connection).unwrap();
+
+        assert_eq!(first, second);
     }
 }

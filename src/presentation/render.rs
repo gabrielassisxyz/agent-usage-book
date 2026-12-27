@@ -10,7 +10,7 @@ use crate::doctor::{CheckStatus, DoctorReport};
 use crate::domain::credits::Credits;
 use crate::domain::failure::FailureClass;
 use crate::domain::freshness::{Freshness, StaleReason};
-use crate::domain::money::{Currency, Money};
+use crate::domain::money::{Currency, Money, Usd};
 use crate::domain::provenance::DerivationId;
 use crate::domain::quota::{PercentagePoints, QuotaRemaining};
 use crate::domain::render::Precision;
@@ -25,11 +25,13 @@ use crate::presentation::boxed::{
 use crate::presentation::precision::{COVERAGE_PERCENT, PERCENT, TOKENS};
 use crate::presentation::style::Style;
 use crate::presentation::vocabulary::{Qualification, coverage_term, quality_term};
+use crate::report::models::{UNKNOWN_ACCOUNT_LABEL, UNKNOWN_HARNESS_LABEL, UNKNOWN_MODEL_LABEL};
 use crate::report::{
-    ActiveActivityState, CoverageReport, LivenessGap, NowReport, PricedCardRef, PricedModelRef,
+    ActiveActivityState, CoverageReport, LivenessGap, PricedCardRef, PricedModelRef,
     ProvenanceGraph, SpendFilterOutcome, SpendGroup, SpendReport, StatusReport, TaskOverheadReport,
     TaskReport, WindowEquivalentDerivation,
 };
+use crate::sessions::{UNKNOWN_PROJECT, UNKNOWN_REPOSITORY};
 use crate::transcripts::TranscriptDriftReport;
 use crate::valuation::ValuationOutcome;
 
@@ -162,20 +164,19 @@ pub fn render_status_report_with_explain(
             line.push_str(" · ");
             line.push_str(reason);
         }
+        append_activity_line(&mut line, report.activity.as_ref());
         return line;
     }
-    let grid = render_status_grid(&report.accounts, now, envelope, style);
-    let mut rendered = if explain == ExplainMode::Off {
-        grid
-    } else {
-        let explain_text = render_explain(&report.provenance, explain);
-        if grid.is_empty() {
-            explain_text
-        } else {
-            format!("{grid}\n\n{explain_text}")
-        }
-    };
+    let mut rendered = render_status_grid(&report.accounts, now, envelope, style);
+    append_activity_line(&mut rendered, report.activity.as_ref());
     if explain != ExplainMode::Off {
+        let explain_text = render_explain(&report.provenance, explain);
+        if !explain_text.is_empty() {
+            if !rendered.is_empty() {
+                rendered.push_str("\n\n");
+            }
+            rendered.push_str(&explain_text);
+        }
         let meter_explain = render_meter_explain(&report.accounts, explain);
         if !meter_explain.is_empty() {
             if !rendered.is_empty() {
@@ -718,40 +719,9 @@ fn render_meter_explain(accounts: &[crate::report::MeterAccount], explain: Expla
     }
 }
 
-/// Renders a now live report.
-pub fn render_now_report(
-    report: &NowReport,
-    now: UtcTimestamp,
-    envelope: ClockSkewEnvelope,
-) -> String {
-    render_now_report_with_explain(report, now, envelope, ExplainMode::Off)
-}
-
-/// Renders a now live report, optionally including the explain block.
-///
-/// `now` and `status` render one account line the same way, through the same
-/// [`meter_account_lines`] helper: a `now` immediately followed by a `status`
-/// cannot disagree on the text because neither has its own line format.
-pub fn render_now_report_with_explain(
-    report: &NowReport,
-    now: UtcTimestamp,
-    envelope: ClockSkewEnvelope,
-    explain: ExplainMode,
-) -> String {
-    // The now command keeps today's rendering byte for byte in every mode: its
-    // dispatch is another change's edit surface, so it passes the plain style
-    // until its own change threads a measured one through.
-    let mut lines = meter_account_lines(&report.accounts, now, envelope, Style::plain());
-    if let Some(activity_line) = render_activity_line(&report.activity) {
-        lines.push(activity_line);
-    }
-    join_report_with_explain(lines, &report.provenance, explain)
-}
-
-/// The one line naming `aub-mgv.5`'s composed activity state, or `None` when the
-/// report evaluated no session at all (no `--session-id` was given). A bare `aub
-/// now` therefore reads identically to `aub status`, a contract this bead does
-/// not touch; the line appears only once something was actually evaluated.
+/// The one line naming `aub-mgv.5`'s composed activity state. An ordinary
+/// status report has no activity value, while a named session with no evidence
+/// has an explicit `NoEvidence` value and therefore still has no text line.
 fn render_activity_line(activity: &ActiveActivityState) -> Option<String> {
     match activity {
         ActiveActivityState::NoEvidence => None,
@@ -778,75 +748,22 @@ fn render_activity_line(activity: &ActiveActivityState) -> Option<String> {
     }
 }
 
-/// One `aub <account> <reading>` line per account, in order, through the shared
-/// meter-reading fragment renderer so wording lives in one place.
-fn meter_account_lines(
-    accounts: &[crate::report::MeterAccount],
-    now: UtcTimestamp,
-    envelope: ClockSkewEnvelope,
-    style: Style,
-) -> Vec<String> {
-    accounts
-        .iter()
-        .map(|account| {
-            let reading = render_meter_reading(
-                &account.reading,
-                METER_UNIT,
-                PERCENT,
-                now,
-                envelope,
-                account
-                    .limiting_window
-                    .as_ref()
-                    .map(LimitingWindowDisplay::from),
-            );
-            // A fresh reading carries a remaining fraction, so its tone is the
-            // account's state at a glance. Stale and auth-required readings
-            // have no fraction to tone and keep their text as the whole
-            // answer; the words never change either way, because freshness is
-            // conveyed in text and never by colour alone.
-            let reading = match &account.reading {
-                Freshness::Fresh { observed, .. } => {
-                    style.paint(style.tone(observed.value().as_ppm()), &reading)
-                }
-                // Two arms rather than one alternation: boundary rule 10 reads
-                // a `Freshness::X { .. }` that is not directly followed by
-                // `=>` as a construction, and the first half of an
-                // alternation is followed by `|`.
-                Freshness::Stale { .. } => reading,
-                Freshness::AuthRequired { .. } => reading,
-            };
-            format!("aub {} {}", account.account.as_str(), reading)
-        })
-        .collect()
-}
-
-/// Joins account lines and, when asked, the explain block below them.
-fn join_report_with_explain(
-    lines: Vec<String>,
-    provenance: &ProvenanceGraph,
-    explain: ExplainMode,
-) -> String {
-    let report_text = lines.join("\n");
-    if explain == ExplainMode::Off {
-        return report_text;
+fn append_activity_line(rendered: &mut String, activity: Option<&ActiveActivityState>) {
+    let Some(activity_line) = activity.and_then(render_activity_line) else {
+        return;
+    };
+    if !rendered.is_empty() {
+        rendered.push('\n');
     }
-    let explain_text = render_explain(provenance, explain);
-    if report_text.is_empty() {
-        explain_text
-    } else {
-        format!("{report_text}\n\n{explain_text}")
-    }
+    rendered.push_str(&activity_line);
 }
 
 /// The unit every token count is rendered in.
 const TOKEN_UNIT: &str = "tokens";
 
-/// The report-to-rendering seam for spend: the window, one line per group with the
-/// four known kinds and any unknown component, each count carrying its unit, then
-/// the ingest summary. The summary is not optional output: a count printed without
-/// what was quarantined, skipped or replayed behind it would read as complete when
-/// nothing proved it was.
+/// The report-to-rendering seam for spend. The human surface is a fixed-width box;
+/// JSON remains the contract for the complete report shape and all unmodelled
+/// components.
 pub fn render_spend_report(report: &SpendReport) -> String {
     render_spend_report_with_explain(report, ExplainMode::Off)
 }
@@ -860,85 +777,848 @@ pub fn render_reconciliation(outcome: &crate::reconciliation::ReconciliationOutc
 
 /// Renders a spend report, optionally including the explain block.
 pub fn render_spend_report_with_explain(report: &SpendReport, explain: ExplainMode) -> String {
+    render_spend_report_with_explain_and_style(report, explain, Style::plain())
+}
+
+/// Renders spend with the terminal style selected by the command invocation.
+pub fn render_spend_report_with_explain_and_style(
+    report: &SpendReport,
+    explain: ExplainMode,
+    style: Style,
+) -> String {
+    let report_text = render_spend_box(report, style);
+    if explain == ExplainMode::Off {
+        return report_text;
+    }
+
+    let mut explain_text = render_explain(&report.provenance, explain);
+    let account_text = render_account_explain(report);
+    if !account_text.is_empty() {
+        explain_text.push_str("\n\n");
+        explain_text.push_str(&account_text);
+    }
+    let priced_text = render_priced_as_explain(report);
+    if !priced_text.is_empty() {
+        explain_text.push_str("\n\n");
+        explain_text.push_str(&priced_text);
+    }
+    let cards_text = render_rate_cards_explain(report);
+    if !cards_text.is_empty() {
+        explain_text.push_str("\n\n");
+        explain_text.push_str(&cards_text);
+    }
+    if report_text.is_empty() {
+        explain_text
+    } else {
+        format!("{report_text}\n\n{explain_text}")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpendTableColumn {
+    Input,
+    Output,
+    CacheRead,
+    CacheWrite,
+    Reasoning,
+    Valuation,
+    Credits,
+}
+
+impl SpendTableColumn {
+    fn header(self) -> &'static str {
+        match self {
+            Self::Input => "input",
+            Self::Output => "output",
+            Self::CacheRead => "cache read",
+            Self::CacheWrite => "cache write",
+            Self::Reasoning => "reasoning",
+            Self::Valuation => "$",
+            Self::Credits => "credits",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SpendTableRow {
+    label_segments: Vec<String>,
+    known: [u64; 4],
+    reasoning: Option<u64>,
+    valuation: Option<String>,
+    credits: Option<String>,
+    partial: bool,
+    dim: bool,
+    details: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct SpendTableSection {
+    title: Option<String>,
+    rows: Vec<SpendTableRow>,
+}
+
+/// Renders the boxed spend surface. Columns are chosen against the narrower of
+/// the measured terminal and the box: a narrow pty drops columns the way a real
+/// narrow terminal would, while a terminal wider than the box never lets the
+/// table outgrow the frame it is drawn in.
+fn render_spend_box(report: &SpendReport, style: Style) -> String {
+    render_spend_box_at_width(report, style, usize::from(style.width()))
+}
+
+fn render_spend_box_at_width(report: &SpendReport, style: Style, measured_width: usize) -> String {
+    let sections = spend_sections(report);
+    let total = spend_total_row(report, report.groups.iter().any(spend_group_has_reasoning));
+    let has_valuation = report.groups.iter().any(spend_group_has_valuation);
+    let has_credits = report.groups.iter().any(spend_group_has_credits);
+    // `--value api-list` is the one text surface that keeps exact counts: every
+    // group carries a valuation exactly when it was requested.
+    let exact = has_valuation;
+    let has_partial = sections
+        .iter()
+        .flat_map(|section| section.rows.iter())
+        .any(|row| row.partial);
+    let mut columns = vec![
+        SpendTableColumn::Input,
+        SpendTableColumn::Output,
+        SpendTableColumn::CacheRead,
+        SpendTableColumn::CacheWrite,
+    ];
+    if total.reasoning.is_some()
+        || sections
+            .iter()
+            .flat_map(|section| section.rows.iter())
+            .any(|row| row.reasoning.is_some())
+    {
+        columns.push(SpendTableColumn::Reasoning);
+    }
+    if has_valuation {
+        columns.push(SpendTableColumn::Valuation);
+    }
+    if has_credits {
+        columns.push(SpendTableColumn::Credits);
+    }
+
+    let box_width = boxed_width(&style);
+    let content_area = boxed_content_area(box_width);
+    let layout_area = measured_width.min(box_width).saturating_sub(6);
+    let key_header = spend_key_header_segments(report);
+    let segment_widths = spend_segment_widths(&key_header, &sections);
+    let mut hidden = Vec::new();
+    while spend_table_width(
+        &key_header,
+        &segment_widths,
+        &columns,
+        &sections,
+        &total,
+        has_partial,
+        exact,
+    ) > layout_area
+        && columns.len() > 3
+    {
+        let candidate = [
+            SpendTableColumn::Reasoning,
+            SpendTableColumn::CacheWrite,
+            SpendTableColumn::Valuation,
+            SpendTableColumn::Credits,
+        ]
+        .into_iter()
+        .find(|candidate| columns.contains(candidate));
+        let Some(candidate) = candidate else { break };
+        columns.retain(|column| *column != candidate);
+        hidden.push(candidate);
+    }
+
+    let mut widths = spend_column_widths(
+        &key_header,
+        &segment_widths,
+        &columns,
+        &sections,
+        &total,
+        exact,
+    );
+    fit_spend_key_column(&mut widths, has_partial, layout_area);
+    let rule_width = spend_table_width_from_widths(&widths, has_partial);
+    let title = truncate_spend_text(&spend_title(report), box_width.saturating_sub(6));
+    let mut lines = vec![boxed_top(&style.paint(style.bold(), &title), box_width)];
+    lines.push(boxed_blank(box_width));
+
+    let nested = report.grouping.len() > 1;
+    for (section_index, section) in sections.iter().enumerate() {
+        if nested && section_index > 0 {
+            lines.push(boxed_blank(box_width));
+        }
+        if let Some(title) = &section.title {
+            let title = truncate_spend_text(title, content_area);
+            lines.push(boxed_body(&style.paint(style.accent(), &title), box_width));
+        }
+        lines.push(boxed_body(
+            &style.paint(
+                style.muted(),
+                &spend_header_line(&key_header, &segment_widths, &columns, &widths),
+            ),
+            box_width,
+        ));
+        lines.push(boxed_rule(rule_width, box_width));
+        for row in &section.rows {
+            let content =
+                spend_row_line(row, &segment_widths, &columns, &widths, exact, has_partial);
+            let content = if row.dim {
+                style.paint(style.dim(), &content)
+            } else {
+                content
+            };
+            lines.push(boxed_body(&content, box_width));
+            for detail in &row.details {
+                lines.extend(
+                    wrap_spend_text(detail, content_area, "  ", "    ")
+                        .into_iter()
+                        .map(|line| boxed_body(&style.paint(style.dim(), &line), box_width)),
+                );
+            }
+        }
+    }
+
+    lines.push(boxed_rule(rule_width, box_width));
+    let total_line = spend_row_line(&total, &segment_widths, &columns, &widths, exact, false);
+    lines.push(boxed_body(
+        &style.paint(style.bold(), &total_line),
+        box_width,
+    ));
+
+    let footer = spend_footer_lines(report, has_valuation, has_credits, has_partial, hidden);
+    if !footer.is_empty() {
+        lines.push(boxed_blank(box_width));
+        lines.extend(
+            footer
+                .iter()
+                .flat_map(|line| wrap_spend_text(line, content_area, "", "  "))
+                .map(|line| boxed_body(&style.paint(style.dim(), &line), box_width)),
+        );
+    }
+    lines.push(boxed_bottom(box_width));
+    lines.join("\n")
+}
+
+/// The legend a `◐` row marker points at. It names what the marker means and
+/// no cause: incomplete coverage can be a day still in progress, a source not
+/// yet read, or a component the parser does not model.
+const SPEND_PARTIAL_LEGEND: &str = "◐ partial: coverage incomplete for this row";
+
+fn spend_footer_lines(
+    report: &SpendReport,
+    has_valuation: bool,
+    has_credits: bool,
+    has_partial: bool,
+    hidden: Vec<SpendTableColumn>,
+) -> Vec<String> {
+    let mut footer = Vec::new();
+    if has_valuation {
+        footer.push("valued at API list-price equivalent".to_string());
+    }
+    match (&report.credit_model, has_credits) {
+        (Some(model), _) => footer.push(format!("credits {}", model.as_str())),
+        (None, true) => footer.push("credits requested with no active cost model".to_string()),
+        (None, false) => {}
+    }
+    if let Some(window) = &report.window_equivalent_window {
+        footer.push(format!(
+            "converted to window-equivalent percentage points for {window}"
+        ));
+    }
+    if has_partial {
+        footer.push(SPEND_PARTIAL_LEGEND.to_string());
+    }
+    for outcome in &report.filters {
+        footer.push(render_spend_filter_exclusion(outcome));
+    }
+    if let Some(note) = &report.stale_rate_card_note {
+        footer.push(format!("note: {note}"));
+    }
+    if report.groups.is_empty() {
+        footer.push(format!(
+            "no usage events in the window: {} outside it, {} undated",
+            report.ingest.events_outside_window, report.ingest.undated_events
+        ));
+    }
+    if let Some(unmapped) = render_unmapped_models(report) {
+        footer.push(unmapped);
+    }
+    footer.extend(
+        hidden
+            .into_iter()
+            .map(|column| format!("{} column hidden: width", column.header())),
+    );
+    footer.push(render_spend_ingest_footer(report));
+    footer.extend(
+        report
+            .ingest
+            .unreadable_files
+            .iter()
+            .map(|file| format!("unreadable: {file}")),
+    );
+    footer
+}
+
+fn spend_title(report: &SpendReport) -> String {
     let grouping = report
         .grouping
         .iter()
         .map(|dimension| dimension.as_str())
         .collect::<Vec<_>>()
         .join(", ");
-    let is_valued = report.groups.iter().any(|g| g.valuation.is_some());
-    let valuation_clause = if is_valued {
-        ", valued at API list-price equivalent"
-    } else {
-        ""
-    };
-    let credit_clause = match &report.credit_model {
-        Some(model) => format!(", converted to credits under cost model {}", model.as_str()),
-        None if report.groups.iter().any(|g| g.credits.is_some()) => {
-            ", credits requested with no active cost model".to_string()
-        }
-        None => String::new(),
-    };
-    let window_equivalent_clause = report
-        .window_equivalent_window
-        .as_deref()
-        .map(|window| format!(", converted to window-equivalent percentage points for {window}"))
-        .unwrap_or_default();
-    let mut lines = vec![format!(
-        "spend from {} to {} (UTC days, end exclusive), grouped by {grouping}{valuation_clause}{credit_clause}{window_equivalent_clause}",
+    let days = spend_window_days(report);
+    let day_label = if days == 1 { "day" } else { "days" };
+    format!(
+        "spend · {} → {} · {days} {day_label} UTC · by {grouping}",
         report.since.iso(),
-        report.until.iso()
-    )];
-    if let Some(generation) = report.metadata.ingestion_generation {
-        lines.push(format!("ingestion generation: {}", generation.get()));
+        report.until.plus_days(-1).iso(),
+    )
+}
+
+fn spend_window_days(report: &SpendReport) -> u64 {
+    let mut date = report.since;
+    let mut days = 0;
+    while date < report.until {
+        days += 1;
+        date = date.next();
     }
-    if let Some(note) = &report.stale_rate_card_note {
-        lines.push(format!("note: {note}"));
-    }
+    days
+}
+
+fn spend_sections(report: &SpendReport) -> Vec<SpendTableSection> {
     if report.groups.is_empty() {
-        lines.push(format!(
-            "no usage events in the window: {} canonical events read, {} outside it, {} undated",
-            report.ingest.events_in_window,
-            report.ingest.events_outside_window,
-            report.ingest.undated_events
-        ));
+        return vec![SpendTableSection {
+            title: None,
+            rows: Vec::new(),
+        }];
     }
+    let nested = report.grouping.len() > 1;
+    if !nested {
+        let rows = report
+            .groups
+            .iter()
+            .flat_map(|group| {
+                let mut leaves = Vec::new();
+                collect_spend_leaves(group, &mut leaves);
+                leaves
+            })
+            .map(|group| spend_table_row(group, false))
+            .collect();
+        return vec![SpendTableSection { title: None, rows }];
+    }
+    let mut sections = Vec::new();
     for group in &report.groups {
-        render_spend_group(group, 0, &mut lines);
+        let mut leaves = Vec::new();
+        collect_spend_leaves(group, &mut leaves);
+        // A model parent with a printable `name` titles its section with
+        // that name (`aub-2mrh`); every other dimension titles with its key
+        // segment as today, with the `unknown-*` sentinels shortened at
+        // render time only.
+        let first_value = match &group.display {
+            Some(display) => display.clone(),
+            None => {
+                spend_segment_display_value(&spend_group_dimension_value(group.key.as_str(), 0))
+                    .to_string()
+            }
+        };
+        sections.push(SpendTableSection {
+            title: Some(format!(
+                "{} · {}",
+                report
+                    .grouping
+                    .first()
+                    .map(|grouping| grouping.as_str())
+                    .unwrap_or("group"),
+                first_value
+            )),
+            rows: leaves
+                .into_iter()
+                .map(|group| spend_table_row(group, true))
+                .collect(),
+        });
     }
-    for outcome in &report.filters {
-        lines.push(render_spend_filter_exclusion(outcome));
+    sections
+}
+
+fn spend_group_has_reasoning(group: &SpendGroup) -> bool {
+    group.usage.unknown().contains_key("reasoning")
+        || group.children.iter().any(spend_group_has_reasoning)
+}
+
+fn spend_group_has_valuation(group: &SpendGroup) -> bool {
+    group.valuation.is_some() || group.children.iter().any(spend_group_has_valuation)
+}
+
+fn spend_group_has_credits(group: &SpendGroup) -> bool {
+    group.credits.is_some() || group.children.iter().any(spend_group_has_credits)
+}
+
+fn collect_spend_leaves<'a>(group: &'a SpendGroup, leaves: &mut Vec<&'a SpendGroup>) {
+    if group.children.is_empty() {
+        leaves.push(group);
+        return;
     }
-    lines.push(render_ingest_summary(report));
-    if let Some(unmapped) = render_unmapped_models(report) {
-        lines.push(unmapped);
+    for child in &group.children {
+        collect_spend_leaves(child, leaves);
     }
-    let report_text = lines.join("\n");
-    if explain == ExplainMode::Off {
-        report_text
-    } else {
-        let mut explain_text = render_explain(&report.provenance, explain);
-        let account_text = render_account_explain(report);
-        if !account_text.is_empty() {
-            explain_text.push_str("\n\n");
-            explain_text.push_str(&account_text);
+}
+
+/// One table row per leaf group. Detail lines under the row carry only the
+/// derived value: the row label already names the group, so repeating the full
+/// key would spend the box width on text the reader has just read.
+fn spend_table_row(group: &SpendGroup, nested: bool) -> SpendTableRow {
+    let known = group.usage.known();
+    let mut details = Vec::new();
+    if let Some(valuation) = &group.valuation {
+        details.push(spend_valuation_description(valuation));
+    }
+    if let Some(credits) = &group.credits {
+        details.push(render_credits(credits));
+    }
+    if let Some(window_equivalent) = &group.window_equivalent {
+        details.push(render_window_equivalent(window_equivalent));
+    }
+    if let Some(term) = quality_term(group.usage.quality()) {
+        details.push(term.term().to_string());
+    }
+    // A model leaf with a printable `name` labels its row with that name
+    // (`aub-2mrh`); every other leaf labels with its key segments as today.
+    // The key itself keeps the priced (or raw) id the JSON emits and the CLI
+    // filters match, so only this label reads the display.
+    let label_segments = match &group.display {
+        Some(display) => vec![fit_spend_group_key(display)],
+        None => spend_row_label_segments(group.key.as_str(), nested),
+    };
+    SpendTableRow {
+        label_segments,
+        known: std::array::from_fn(|index| known.value(TokenKind::ALL[index])),
+        reasoning: group
+            .usage
+            .unknown()
+            .get("reasoning")
+            .map(|count| count.value()),
+        valuation: group.valuation.as_ref().map(spend_valuation_cell),
+        credits: group.credits.as_ref().map(spend_credits_cell),
+        partial: group.usage.coverage().missing().is_some(),
+        dim: spend_group_dimension_value(group.key.as_str(), usize::MAX).starts_with("unknown-"),
+        details,
+    }
+}
+
+fn spend_total_row(report: &SpendReport, has_reasoning: bool) -> SpendTableRow {
+    let mut known = [0_u64; 4];
+    let mut reasoning = 0_u64;
+    let mut valuation: Option<ValuationOutcome<Usd>> = None;
+    let mut credit_micros = 0_i64;
+    let mut has_credits = false;
+    let mut credits_unavailable = false;
+    for group in &report.groups {
+        for (index, kind) in TokenKind::ALL.into_iter().enumerate() {
+            known[index] = known[index].saturating_add(group.usage.known().value(kind));
         }
-        let priced_text = render_priced_as_explain(report);
-        if !priced_text.is_empty() {
-            explain_text.push_str("\n\n");
-            explain_text.push_str(&priced_text);
+        if let Some(count) = group.usage.unknown().get("reasoning") {
+            reasoning = reasoning.saturating_add(count.value());
         }
-        let cards_text = render_rate_cards_explain(report);
-        if !cards_text.is_empty() {
-            explain_text.push_str("\n\n");
-            explain_text.push_str(&cards_text);
+        if let Some(value) = &group.valuation {
+            valuation = Some(match valuation {
+                Some(total) => total.combine(value.clone()),
+                None => value.clone(),
+            });
         }
-        if report_text.is_empty() {
-            explain_text
+        if let Some(value) = &group.credits {
+            has_credits = true;
+            match value {
+                Derivation::Available(qualified) => {
+                    let (value, _, _, _) = qualified.clone().into_parts();
+                    credit_micros = credit_micros.saturating_add(value.micros());
+                }
+                Derivation::Unavailable { .. } => credits_unavailable = true,
+            }
+        }
+    }
+    let credits = has_credits.then(|| {
+        if credits_unavailable {
+            "\u{2014}".to_string()
         } else {
-            format!("{report_text}\n\n{explain_text}")
+            render_credits_amount(Credits::from_micros(credit_micros))
+        }
+    });
+    SpendTableRow {
+        label_segments: vec!["total".to_string()],
+        known,
+        reasoning: has_reasoning.then_some(reasoning),
+        valuation: valuation.as_ref().map(spend_valuation_cell),
+        credits,
+        partial: false,
+        dim: false,
+        details: Vec::new(),
+    }
+}
+
+fn spend_valuation_description(value: &ValuationOutcome<crate::domain::money::Usd>) -> String {
+    match value {
+        ValuationOutcome::Complete(equivalent) => format!(
+            "API list-price equivalent ${}",
+            render_money_amount(equivalent.amount())
+        ),
+        ValuationOutcome::Incomplete { .. } | ValuationOutcome::UnsupportedCurrency { .. } => {
+            "API list-price equivalent unavailable".to_string()
         }
     }
+}
+
+fn spend_valuation_cell(value: &ValuationOutcome<crate::domain::money::Usd>) -> String {
+    match value {
+        ValuationOutcome::Complete(equivalent) => render_money_amount(equivalent.amount()),
+        ValuationOutcome::Incomplete {
+            known_price_subtotal,
+            ..
+        } => format!(
+            "known {}",
+            render_money_amount(known_price_subtotal.amount())
+        ),
+        ValuationOutcome::UnsupportedCurrency { .. } => "\u{2014}".to_string(),
+    }
+}
+
+fn spend_credits_cell(value: &Derivation<Credits>) -> String {
+    match value {
+        Derivation::Available(qualified) => {
+            let (value, _, _, _) = qualified.clone().into_parts();
+            render_credits_amount(value)
+        }
+        Derivation::Unavailable { .. } => "\u{2014}".to_string(),
+    }
+}
+
+fn spend_group_dimension_value(key: &str, index: usize) -> String {
+    let parts = key.split(" / ").collect::<Vec<_>>();
+    let part = if index == usize::MAX {
+        parts.last().copied().unwrap_or(key)
+    } else {
+        parts
+            .get(index)
+            .copied()
+            .or_else(|| parts.last().copied())
+            .unwrap_or(key)
+    };
+    part.split_once('=')
+        .map(|(_, value)| value)
+        .unwrap_or(part)
+        .to_string()
+}
+
+/// The row label as its segments: under a nested grouping the section title
+/// already names the first dimension, so the label keeps every remaining
+/// dimension's value. A
+/// grouping of three or more dimensions therefore keeps each value visible
+/// instead of showing only the innermost one.
+///
+/// The segments survive as a vector as far as the width computation so each
+/// `·`-separated segment can be padded to its own width; they are joined only
+/// when the line is laid out.
+fn spend_row_label_segments(key: &str, nested: bool) -> Vec<String> {
+    let values = key
+        .split(" / ")
+        .map(|part| {
+            let value = part.split_once('=').map(|(_, value)| value).unwrap_or(part);
+            fit_spend_group_key(spend_segment_display_value(value))
+        })
+        .collect::<Vec<_>>();
+    let skip = if nested && values.len() > 1 {
+        1
+    } else {
+        values.len().saturating_sub(1)
+    };
+    values[skip..].to_vec()
+}
+
+/// Renders one group-key value for the text table: the five `unknown-*`
+/// sentinel buckets print as `unknown`. The group key itself keeps the full
+/// sentinel (it is what the JSON emits verbatim and what `--account`,
+/// `--repo` and `--project` match against), so this mapping runs at render
+/// time only, against the label, never against `group.key`.
+fn spend_segment_display_value(value: &str) -> &str {
+    if value == UNKNOWN_ACCOUNT_LABEL
+        || value == UNKNOWN_HARNESS_LABEL
+        || value == UNKNOWN_MODEL_LABEL
+        || value == UNKNOWN_PROJECT
+        || value == UNKNOWN_REPOSITORY
+    {
+        "unknown"
+    } else {
+        value
+    }
+}
+
+/// Lays out label segments on per-segment widths: every segment but the shape
+/// of a single-segment label is padded to its column so the `·` separators
+/// line up. A section whose rows have one segment renders exactly as before,
+/// with no padding added here (the cell join still sizes the column).
+fn spend_format_label_segments(segments: &[String], widths: &[usize]) -> String {
+    if segments.len() <= 1 || widths.len() != segments.len() {
+        return segments.join(" · ");
+    }
+    segments
+        .iter()
+        .enumerate()
+        .map(|(index, segment)| format!("{segment:<width$}", width = widths[index]))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// One width per label segment: the widest value of that segment across the
+/// header and every row of every section, so the whole report shares one grid.
+/// The total row spans the key column rather than owning a segment, so it
+/// sizes the column only when its `total` label outgrows the padded grid.
+fn spend_segment_widths(header: &[String], sections: &[SpendTableSection]) -> Vec<usize> {
+    let mut widths = header
+        .iter()
+        .map(|segment| segment.chars().count())
+        .collect::<Vec<_>>();
+    for row in sections.iter().flat_map(|section| section.rows.iter()) {
+        if row.label_segments.len() != widths.len() {
+            continue;
+        }
+        for (index, segment) in row.label_segments.iter().enumerate() {
+            widths[index] = widths[index].max(segment.chars().count());
+        }
+    }
+    widths
+}
+
+/// The padded width of the whole key column: the segments joined with their
+/// separators, or the `total` label when that alone is wider.
+fn spend_key_column_total_width(segment_widths: &[usize], total: &SpendTableRow) -> usize {
+    let padded = segment_widths.iter().sum::<usize>() + segment_widths.len().saturating_sub(1) * 3;
+    let total_label = total.label_segments.join(" · ");
+    padded.max(total_label.chars().count())
+}
+
+/// The key column's header as its segments, one per dimension the rows show.
+fn spend_key_header_segments(report: &SpendReport) -> Vec<String> {
+    let names = report
+        .grouping
+        .iter()
+        .map(|grouping| grouping.as_str())
+        .collect::<Vec<_>>();
+    match names.len() {
+        0 => vec!["group".to_string()],
+        1 => vec![names[0].to_string()],
+        _ => names[1..].iter().map(|name| name.to_string()).collect(),
+    }
+}
+
+fn fit_spend_group_key(value: &str) -> String {
+    const MAX_GROUP_KEY_WIDTH: usize = 24;
+    truncate_spend_text(value, MAX_GROUP_KEY_WIDTH)
+}
+
+/// Shortens text to `width` characters, marking the cut with `…`.
+fn truncate_spend_text(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_string();
+    }
+    let mut shortened = text
+        .chars()
+        .take(width.saturating_sub(1))
+        .collect::<String>();
+    shortened.push('…');
+    shortened
+}
+
+/// Breaks free text into lines no wider than `width`, at spaces where it can.
+/// A word longer than a whole line is split by characters, because a detail or
+/// a footer note must stay inside the box rather than push its right rail out.
+fn wrap_spend_text(text: &str, width: usize, first: &str, rest: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut current = first.to_string();
+    let mut has_word = false;
+    for word in text.split(' ').filter(|word| !word.is_empty()) {
+        let current_len = current.chars().count();
+        let word_len = word.chars().count();
+        if has_word && current_len + 1 + word_len > width {
+            lines.push(std::mem::replace(&mut current, rest.to_string()));
+            has_word = false;
+        }
+        let mut word = word.to_string();
+        while !has_word && current.chars().count() + word.chars().count() > width {
+            let room = width.saturating_sub(current.chars().count()).max(1);
+            let head = word.chars().take(room).collect::<String>();
+            word = word.chars().skip(room).collect();
+            current.push_str(&head);
+            lines.push(std::mem::replace(&mut current, rest.to_string()));
+        }
+        if has_word {
+            current.push(' ');
+        }
+        current.push_str(&word);
+        has_word = true;
+    }
+    lines.push(current);
+    lines
+}
+
+/// Formats token counts for the compact human table: under 1k the exact
+/// integer, under 1M thousands with one decimal, else millions with one
+/// decimal. Rounding is done before choosing the suffix, so 999,999 is
+/// promoted to `1.0M` rather than shown as `1000.0k`.
+pub fn format_spend_count(raw: u64) -> String {
+    if raw < 1_000 {
+        return raw.to_string();
+    }
+    let kilo_tenths = raw.saturating_add(50) / 100;
+    if kilo_tenths < 10_000 {
+        return format!("{}.{}k", kilo_tenths / 10, kilo_tenths % 10);
+    }
+    let mega_tenths = raw.saturating_add(50_000) / 100_000;
+    format!("{}.{}M", mega_tenths / 10, mega_tenths % 10)
+}
+
+fn spend_count_cell(raw: u64, exact: bool) -> String {
+    if exact {
+        raw.to_string()
+    } else {
+        format_spend_count(raw)
+    }
+}
+
+fn spend_header_line(
+    key_header: &[String],
+    segment_widths: &[usize],
+    columns: &[SpendTableColumn],
+    widths: &[usize],
+) -> String {
+    let mut cells = vec![truncate_spend_text(
+        &spend_format_label_segments(key_header, segment_widths),
+        widths.first().copied().unwrap_or(0),
+    )];
+    cells.extend(columns.iter().map(|column| column.header().to_string()));
+    spend_join_cells(&cells, widths, false)
+}
+
+fn spend_row_line(
+    row: &SpendTableRow,
+    segment_widths: &[usize],
+    columns: &[SpendTableColumn],
+    widths: &[usize],
+    exact: bool,
+    include_marker: bool,
+) -> String {
+    let mut cells = vec![truncate_spend_text(
+        &spend_format_label_segments(&row.label_segments, segment_widths),
+        widths.first().copied().unwrap_or(0),
+    )];
+    cells.extend(
+        columns
+            .iter()
+            .map(|column| spend_row_cell(row, *column, exact)),
+    );
+    let mut line = spend_join_cells(&cells, widths, true);
+    if include_marker && row.partial {
+        line.push_str("  ◐");
+    }
+    line
+}
+
+fn spend_row_cell(row: &SpendTableRow, column: SpendTableColumn, exact: bool) -> String {
+    match column {
+        SpendTableColumn::Input => spend_count_cell(row.known[0], exact),
+        SpendTableColumn::Output => spend_count_cell(row.known[1], exact),
+        SpendTableColumn::CacheRead => spend_count_cell(row.known[2], exact),
+        SpendTableColumn::CacheWrite => spend_count_cell(row.known[3], exact),
+        SpendTableColumn::Reasoning => row
+            .reasoning
+            .map(|value| spend_count_cell(value, exact))
+            .unwrap_or_else(|| "\u{2014}".to_string()),
+        SpendTableColumn::Valuation => row
+            .valuation
+            .clone()
+            .unwrap_or_else(|| "\u{2014}".to_string()),
+        SpendTableColumn::Credits => row
+            .credits
+            .clone()
+            .unwrap_or_else(|| "\u{2014}".to_string()),
+    }
+}
+
+fn spend_column_widths(
+    key_header: &[String],
+    segment_widths: &[usize],
+    columns: &[SpendTableColumn],
+    sections: &[SpendTableSection],
+    total: &SpendTableRow,
+    exact: bool,
+) -> Vec<usize> {
+    let rows = sections
+        .iter()
+        .flat_map(|section| section.rows.iter())
+        .chain(std::iter::once(total))
+        .collect::<Vec<_>>();
+    let mut widths = std::iter::once(spend_key_column_total_width(segment_widths, total))
+        .chain(columns.iter().map(|column| column.header().chars().count()))
+        .collect::<Vec<_>>();
+    widths[0] = widths[0].max(key_header.join(" · ").chars().count());
+    for row in rows {
+        widths[0] = widths[0].max(
+            spend_format_label_segments(&row.label_segments, segment_widths)
+                .chars()
+                .count(),
+        );
+        for (index, column) in columns.iter().enumerate() {
+            widths[index + 1] =
+                widths[index + 1].max(spend_row_cell(row, *column, exact).chars().count());
+        }
+    }
+    widths
+}
+
+/// Narrows the key column when the table still outgrows the layout after the
+/// optional columns are gone: labels are cut with `…` rather than letting a
+/// row run past the box. The floor keeps `total` legible.
+fn fit_spend_key_column(widths: &mut [usize], has_partial: bool, area: usize) {
+    const MIN_KEY_WIDTH: usize = 5;
+    let table = spend_table_width_from_widths(widths, has_partial);
+    if table <= area || widths.is_empty() {
+        return;
+    }
+    widths[0] = widths[0].saturating_sub(table - area).max(MIN_KEY_WIDTH);
+}
+
+fn spend_table_width(
+    key_header: &[String],
+    segment_widths: &[usize],
+    columns: &[SpendTableColumn],
+    sections: &[SpendTableSection],
+    total: &SpendTableRow,
+    has_partial: bool,
+    exact: bool,
+) -> usize {
+    let widths = spend_column_widths(key_header, segment_widths, columns, sections, total, exact);
+    spend_table_width_from_widths(&widths, has_partial)
+}
+
+fn spend_table_width_from_widths(widths: &[usize], has_partial: bool) -> usize {
+    widths.iter().sum::<usize>()
+        + widths.len().saturating_sub(1) * 2
+        + if has_partial { 3 } else { 0 }
+}
+
+fn spend_join_cells(cells: &[String], widths: &[usize], numeric: bool) -> String {
+    let mut line = String::new();
+    for (index, cell) in cells.iter().enumerate() {
+        if index > 0 {
+            line.push_str("  ");
+        }
+        let width = widths.get(index).copied().unwrap_or(cell.chars().count());
+        let right = numeric && index > 0;
+        if right {
+            line.push_str(&format!("{cell:>width$}"));
+        } else {
+            line.push_str(&format!("{cell:<width$}"));
+        }
+    }
+    line.trim_end().to_string()
 }
 
 /// The vendor and model behind every group's valuation, under `--explain`.
@@ -1034,11 +1714,11 @@ fn render_unmapped_models(report: &SpendReport) -> Option<String> {
 /// never loses the gap (aub-satk).
 fn render_spend_filter_exclusion(outcome: &SpendFilterOutcome) -> String {
     format!(
-        "excluded by {}: {} sessions ({} {})",
-        outcome.filter.flag,
+        "excluded: {} sessions, of which {} {} (via {})",
         outcome.excluded.sessions,
         outcome.excluded.unknown_sessions,
         outcome.filter.dimension.unknown_bucket(),
+        outcome.filter.flag,
     )
 }
 
@@ -1046,6 +1726,8 @@ fn render_spend_filter_exclusion(outcome: &SpendFilterOutcome) -> String {
 /// unless the report was grouped by account. Each line names the account, its
 /// effective evidence class, and the exact markers that produced it, so the
 /// human output carries the same references the JSON explain does (aub-mgv.4).
+/// An inherited attribution names the ancestor session it came from
+/// (`aub-wvrw`), so an inherited row stays distinguishable from a direct one.
 fn render_account_explain(report: &SpendReport) -> String {
     if report.account_explain.is_empty() {
         return String::new();
@@ -1062,11 +1744,18 @@ fn render_account_explain(report: &SpendReport) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        lines.push(format!(
+        let mut line = format!(
             "  {}  evidence_class={}  markers=[{markers}]",
             group.key.as_str(),
             group.evidence_class.as_str()
-        ));
+        );
+        if !group.inherited_from.is_empty() {
+            line.push_str(&format!(
+                "  inherited_from=[{}]",
+                group.inherited_from.join(", ")
+            ));
+        }
+        lines.push(line);
     }
     lines.join("\n")
 }
@@ -1151,56 +1840,6 @@ pub fn render_explain(graph: &ProvenanceGraph, mode: ExplainMode) -> String {
     lines.join("\n")
 }
 
-fn render_spend_group(group: &SpendGroup, depth: usize, lines: &mut Vec<String>) {
-    let known = group.usage.known();
-    let mut parts: Vec<String> = TokenKind::ALL
-        .iter()
-        .map(|kind| {
-            format!(
-                "{} {}",
-                token_kind_label(*kind),
-                render_count(known.value(*kind))
-            )
-        })
-        .collect();
-    for (name, count) in group.usage.unknown() {
-        parts.push(format!("{name} {}", render_count(count.value())));
-    }
-    if let Some(valuation) = &group.valuation {
-        match valuation {
-            ValuationOutcome::Complete(equiv) => {
-                parts.push(format!(
-                    "API list-price equivalent ${}",
-                    render_money_amount(equiv.amount())
-                ));
-            }
-            ValuationOutcome::Incomplete { .. } | ValuationOutcome::UnsupportedCurrency { .. } => {
-                parts.push("API list-price equivalent unavailable".to_string());
-            }
-        }
-    }
-    if let Some(credits) = &group.credits {
-        parts.push(render_credits(credits));
-    }
-    if let Some(window_equivalent) = &group.window_equivalent {
-        parts.push(render_window_equivalent(window_equivalent));
-    }
-    let qualification = match quality_term(group.usage.quality()) {
-        Some(term) => term,
-        None => coverage_term(group.usage.coverage()),
-    };
-    lines.push(format!(
-        "{}{}  {} ({})",
-        "  ".repeat(depth),
-        group.key.as_str(),
-        parts.join(" · "),
-        qualification.term()
-    ));
-    for child in &group.children {
-        render_spend_group(child, depth + 1, lines);
-    }
-}
-
 /// The credit term of a spend line: the qualified amount, or the refusal naming
 /// every fact it is missing. A refusal is rendered next to the tokens rather than
 /// in place of them, so a window whose credits cannot be derived still reports the
@@ -1237,13 +1876,33 @@ fn render_window_equivalent(result: &WindowEquivalentDerivation) -> String {
                 Some(term) => term,
                 None => coverage_term(&value.coverage),
             };
-            format!(
-                "window equivalent [{}, {}] percentage points ({}; calibration {})",
+            let figure = format!(
+                "window equivalent [{}, {}] percentage points",
                 render_percentage_points(value.interval.lower()),
                 render_percentage_points(value.interval.upper()),
-                qualification.term(),
-                value.calibration_id.as_str(),
-            )
+            );
+            match &value.basis {
+                crate::report::WindowEquivalentBasis::Calibration(id) => format!(
+                    "{figure} ({}; calibration {})",
+                    qualification.term(),
+                    id.as_str(),
+                ),
+                // The label goes immediately after the figure, before anything
+                // else, because a reader who stops at the end of the number
+                // must already have been told what kind of number it is
+                // (`aub-8vpc`).
+                crate::report::WindowEquivalentBasis::RateCardEstimate { rate_card_ids } => {
+                    format!(
+                        "{figure} (estimated) from rate card{} {}",
+                        if rate_card_ids.len() == 1 { "" } else { "s" },
+                        rate_card_ids
+                            .iter()
+                            .map(i64::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    )
+                }
+            }
         }
         WindowEquivalentDerivation::Unavailable { missing, .. } => format!(
             "window equivalent unavailable: {}",
@@ -1299,39 +1958,25 @@ fn token_kind_label(kind: TokenKind) -> &'static str {
     }
 }
 
-fn render_ingest_summary(report: &SpendReport) -> String {
+fn render_spend_ingest_footer(report: &SpendReport) -> String {
     let ingest = &report.ingest;
     let quarantined: u64 = ingest.quarantined_by_class.values().sum();
-    let by_class = ingest
-        .quarantined_by_class
-        .iter()
-        .map(|(class, count)| format!("{class} {count}"))
-        .collect::<Vec<_>>()
-        .join(", ");
     let mut line = format!(
-        "ingest: {} files read, {} skipped (unchanged before the window), {} unreadable · {} canonical events in window, {} outside, {} undated · {} replayed occurrences, {} collisions, {} without identity · {} quarantined",
-        ingest.files_read,
-        ingest.files_skipped_before_window,
-        ingest.unreadable_files.len(),
+        "{} events · {} files read · {} quarantined · generation {}",
         ingest.events_in_window,
-        ingest.events_outside_window,
-        ingest.undated_events,
-        ingest.replayed_occurrences,
-        ingest.collisions,
-        ingest.without_identity,
-        quarantined
+        ingest.files_read,
+        quarantined,
+        report
+            .metadata
+            .ingestion_generation
+            .map(|generation| generation.get().to_string())
+            .unwrap_or_else(|| "unknown".to_string())
     );
     if ingest.refresh_attempted {
         line.push_str(" · refresh requested");
     }
     if let Some(failure) = &ingest.refresh_failure {
         line.push_str(&format!(" · refresh incomplete: {failure}"));
-    }
-    if !by_class.is_empty() {
-        line.push_str(&format!(" ({by_class})"));
-    }
-    for file in &ingest.unreadable_files {
-        line.push_str(&format!("\nunreadable: {file}"));
     }
     line
 }
@@ -1387,6 +2032,10 @@ pub fn render_task_report_with_explain(report: &TaskReport, explain: ExplainMode
     lines.push(kind_line);
     lines.push(format!("usage: {}", render_usage_line(&report.usage)));
     lines.push(format!("credits: {}", render_credits(&report.credits)));
+    lines.push(format!(
+        "claim binding: {} unresolved · {} ambiguous",
+        report.claim_resolution.unresolved, report.claim_resolution.ambiguous
+    ));
     if report.sessions.is_empty() {
         lines.push("sessions: none".to_string());
     } else {
@@ -1639,6 +2288,7 @@ pub fn render_doctor_report(report: &DoctorReport) -> String {
             CheckStatus::Pass | CheckStatus::PassWithDetail(_) => "PASS".to_string(),
             CheckStatus::Fail(_) => "FAIL".to_string(),
             CheckStatus::Warn(_) => "WARN".to_string(),
+            CheckStatus::Info(_) => "INFO".to_string(),
             CheckStatus::NotApplicable(_) => "N/A ".to_string(),
             CheckStatus::NotYetAvailable { .. } => "TODO".to_string(),
         };
@@ -1646,6 +2296,7 @@ pub fn render_doctor_report(report: &DoctorReport) -> String {
         match &outcome.status {
             CheckStatus::Fail(reason)
             | CheckStatus::Warn(reason)
+            | CheckStatus::Info(reason)
             | CheckStatus::NotApplicable(reason)
             | CheckStatus::PassWithDetail(reason) => {
                 line.push_str(&format!(": {reason}"));
@@ -1661,10 +2312,11 @@ pub fn render_doctor_report(report: &DoctorReport) -> String {
         lines.push(line);
     }
     lines.push(format!(
-        "Summary: {} passed, {} failed, {} warned, {} not applicable, {} not yet available",
+        "Summary: {} passed, {} failed, {} warned, {} informational, {} not applicable, {} not yet available",
         report.passed(),
         report.failed(),
         report.warned(),
+        report.informational(),
         report.not_applicable(),
         report.not_yet_available(),
     ));
@@ -2396,6 +3048,9 @@ pub fn render_can_run_report(report: &crate::report::CanRunReport) -> String {
         crate::report::CanRunOutcome::Ready(ready) => {
             let mut out = String::new();
             out.push_str(&format!("can-run: {}\n", report.task_kind));
+            if let Some(bead) = &report.task_bead {
+                out.push_str(&format!("bead: {bead}\n"));
+            }
             out.push_str(&format!("account: {}\n", report.account));
             out.push_str(&format!("model: {}\n\n", report.model));
 
@@ -2408,11 +3063,19 @@ pub fn render_can_run_report(report: &crate::report::CanRunReport) -> String {
             ));
             for w in &ready.windows {
                 let pct = format!("{:.1}%", w.remaining_fraction_ppm as f64 / 10_000.0);
+                // The label sits on the headroom, which is the number a reader
+                // acts on; naming the basis earlier in the line is not enough,
+                // because the eye stops at the figure (`aub-8vpc`).
+                let estimated = if w.basis.is_estimate() {
+                    " (estimated)"
+                } else {
+                    ""
+                };
                 out.push_str(&format!(
-                    "  - {:<14}  {:>4} remaining  calibration #{}  headroom {} credits\n",
+                    "  - {:<14}  {:>4} remaining  {}  headroom {} credits{estimated}\n",
                     w.semantic_key.as_str(),
                     pct,
-                    w.calibration_id,
+                    w.basis.describe(),
                     format_credit_interval_commas(w.headroom)
                 ));
             }
@@ -2492,7 +3155,11 @@ pub fn render_can_run_report(report: &crate::report::CanRunReport) -> String {
             out
         }
         crate::report::CanRunOutcome::Refused(refused) => {
-            let mut out = format!("assessment: {}\n", refused.verdict.as_str());
+            let mut out = String::new();
+            if let Some(bead) = &report.task_bead {
+                out.push_str(&format!("bead: {bead}\n"));
+            }
+            out.push_str(&format!("assessment: {}\n", refused.verdict.as_str()));
             if refused.missing.len() == 1 && refused.attribution_quality.is_none() {
                 out.push_str(&format!("reason: {}\n", refused.missing[0].reason));
             } else {
@@ -2619,7 +3286,7 @@ pub fn render_calibrate_show_entry(entry: &crate::report::CalibrateShowEntry) ->
 
 /// Renders the `calibrate show` report: one block per active scope.
 pub fn render_calibrate_show_report(report: &crate::report::CalibrateShowReport) -> String {
-    if report.entries.is_empty() {
+    if report.entries.is_empty() && report.per_kind_entries.is_empty() {
         return "no active calibration; fit and activate one with `aub calibrate fit` and `aub calibrate activate`"
             .to_string();
     }
@@ -2627,15 +3294,122 @@ pub fn render_calibrate_show_report(report: &crate::report::CalibrateShowReport)
         .entries
         .iter()
         .map(render_calibrate_show_entry)
+        .chain(report.per_kind_entries.iter().map(|entry| {
+            let heading = if entry.is_active {
+                format!(
+                    "active per-kind window calibration {}\n",
+                    entry.result.calibration_id
+                )
+            } else {
+                format!(
+                    "per-kind window calibration {} ({})\n",
+                    entry.result.calibration_id, entry.health_label
+                )
+            };
+            format!(
+                "{heading}\n{}health:          {}\n",
+                render_calibrate_per_kind_result(&entry.result),
+                entry.health_label
+            )
+        }))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Renders the body every report shares for a per-kind result: one line per
+/// kind with its estimate and interval, the condition number against the
+/// threshold it was accepted under, and both residuals. No credits-per-point
+/// line appears, because a per-kind result has no such figure.
+pub fn render_calibrate_per_kind_result(
+    result: &crate::report::CalibratePerKindResultView,
+) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "provider/window: {} / {}\n",
+        result.provider, result.window_semantic_key
+    ));
+    out.push_str(&format!("plan:            {}\n", result.plan_tier));
+    out.push_str(&format!(
+        "evidence:        candidate {} of experiment {}\n",
+        result.candidate_id, result.experiment_id
+    ));
+    out.push_str(&format!("method:          {}\n", result.statistical_method));
+    out.push_str("coefficients (micro-ppm of quota per token):\n");
+    for coefficient in &result.coefficients {
+        out.push_str(&format!(
+            "  - {:<12} {} [{}..={}] (std error {})\n",
+            coefficient.kind_label,
+            coefficient.estimate_micro_ppm_per_token,
+            coefficient.interval_low_micro_ppm_per_token,
+            coefficient.interval_high_micro_ppm_per_token,
+            coefficient.std_error_micro_ppm_per_token
+        ));
+    }
+    out.push_str(&format!(
+        "condition:       {} micros (threshold {})\n",
+        result.condition_number_micros, result.condition_number_threshold_micros
+    ));
+    out.push_str(&format!(
+        "residual:        {} ppm of quota\n",
+        result.fit_residual_ppm
+    ));
+    out.push_str(&format!(
+        "held-out:        {} ppm of quota over {} validation observations ({} {})\n",
+        result.held_out_residual_ppm,
+        result.validation_observations,
+        result.validation_method,
+        result.validation_version
+    ));
+    out.push_str(&format!(
+        "input hash:      {} (count {})\n",
+        result.inputs_digest_hex, result.inputs_count
+    ));
+    out.push_str(&format!(
+        "fitter:          {} / revision {}\n",
+        result.aub_version, result.source_revision
+    ));
+    out.push_str(&format!(
+        "fit date:        {} nanos\n",
+        result.fit_timestamp_nanos
+    ));
+    out
+}
+
+fn render_calibrate_lifecycle_events(
+    out: &mut String,
+    events: &[crate::report::CalibrateLifecycleEventView],
+) {
+    if events.is_empty() {
+        out.push_str("  events: none (provisional)\n");
+        return;
+    }
+    out.push_str("  events:\n");
+    for event in events {
+        match &event.supersedes {
+            Some(predecessor) => out.push_str(&format!(
+                "    - {} at {} by {} (policy {}) supersedes {}\n",
+                event.kind_label,
+                event.event_at_nanos,
+                event.actor,
+                event.activation_policy_version,
+                predecessor
+            )),
+            None => out.push_str(&format!(
+                "    - {} at {} by {} (policy {})\n",
+                event.kind_label,
+                event.event_at_nanos,
+                event.actor,
+                event.activation_policy_version
+            )),
+        }
+    }
 }
 
 /// Renders the `calibrate history` report: every calibration with its health
 /// state and its activation and supersession events. Each entry carries its
 /// fitted value with its residual and uncertainty, never a bare coefficient.
 pub fn render_calibrate_history_report(report: &crate::report::CalibrateHistoryReport) -> String {
-    if report.entries.is_empty() {
+    if report.entries.is_empty() && report.per_kind_entries.is_empty() {
         return "no calibrations recorded".to_string();
     }
     let mut out = String::new();
@@ -2665,30 +3439,17 @@ pub fn render_calibrate_history_report(report: &crate::report::CalibrateHistoryR
             "  fit date: {} nanos\n",
             entry.fit_timestamp_nanos
         ));
-        if entry.events.is_empty() {
-            out.push_str("  events: none (provisional)\n");
-        } else {
-            out.push_str("  events:\n");
-            for event in &entry.events {
-                match &event.supersedes {
-                    Some(predecessor) => out.push_str(&format!(
-                        "    - {} at {} by {} (policy {}) supersedes {}\n",
-                        event.kind_label,
-                        event.event_at_nanos,
-                        event.actor,
-                        event.activation_policy_version,
-                        predecessor
-                    )),
-                    None => out.push_str(&format!(
-                        "    - {} at {} by {} (policy {})\n",
-                        event.kind_label,
-                        event.event_at_nanos,
-                        event.actor,
-                        event.activation_policy_version
-                    )),
-                }
-            }
+        render_calibrate_lifecycle_events(&mut out, &entry.events);
+    }
+    for entry in &report.per_kind_entries {
+        out.push_str(&format!(
+            "per-kind calibration {} ({})\n",
+            entry.result.calibration_id, entry.health_label
+        ));
+        for line in render_calibrate_per_kind_result(&entry.result).lines() {
+            out.push_str(&format!("  {line}\n"));
         }
+        render_calibrate_lifecycle_events(&mut out, &entry.events);
     }
     out
 }
@@ -2758,6 +3519,41 @@ pub fn render_calibrate_promote_report(report: &crate::report::CalibratePromoteR
         report.result_id, report.activation_policy_version
     ));
     out
+}
+
+/// Renders the `calibrate promote` report for a joint candidate: the per-kind
+/// result recorded, and the statement that nothing was activated.
+pub fn render_calibrate_per_kind_promote_report(
+    report: &crate::report::CalibratePerKindPromoteReport,
+) -> String {
+    let result = &report.result;
+    format!(
+        "per-kind calibration {} recorded from joint candidate {}\n{}not activated; activate with `aub calibrate activate {} --policy-version {}`\n",
+        result.calibration_id,
+        result.candidate_id,
+        render_calibrate_per_kind_result(result),
+        result.calibration_id,
+        result.activation_policy_version
+    )
+}
+
+/// Renders the `calibrate activate` report for a per-kind result.
+pub fn render_calibrate_per_kind_activate_report(
+    report: &crate::report::CalibratePerKindActivateReport,
+) -> String {
+    let predecessor = report
+        .supersedes
+        .as_ref()
+        .map(|id| format!(" (supersedes {id})"))
+        .unwrap_or_default();
+    format!(
+        "per-kind calibration {} active{predecessor} by {} under policy {} at {}\n{}",
+        report.result.calibration_id,
+        report.actor,
+        report.activation_policy_version,
+        report.event_at_nanos,
+        render_calibrate_per_kind_result(&report.result)
+    )
 }
 
 /// Renders the `calibrate activate` report: the explicit activation just
@@ -4500,7 +5296,7 @@ mod tests {
         );
         assert_eq!(
             render_spend_filter_exclusion(&outcome),
-            "excluded by --account: 3 sessions (2 unknown-account)"
+            "excluded: 3 sessions, of which 2 unknown-account (via --account)"
         );
 
         let spend_report = |filters: Vec<SpendFilterOutcome>| {
@@ -4526,11 +5322,11 @@ mod tests {
         let rendered = render_spend_report(&spend_report(vec![outcome.clone()]));
         let filter_line = rendered
             .lines()
-            .position(|line| line.starts_with("excluded by --account:"))
+            .position(|line| line.contains("excluded: 3 sessions, of which 2 unknown-account"))
             .expect("the filter footer is present for an active filter");
         let ingest_line = rendered
             .lines()
-            .position(|line| line.starts_with("ingest:"))
+            .position(|line| line.contains("5 events · 1 files read"))
             .expect("the ingest line is always present");
         assert!(
             filter_line < ingest_line,
@@ -4539,7 +5335,7 @@ mod tests {
 
         let no_filter = render_spend_report(&spend_report(Vec::new()));
         assert!(
-            !no_filter.contains("excluded by"),
+            !no_filter.contains("excluded:"),
             "a filter-free report carries no filter footer: {no_filter}"
         );
 
@@ -4558,5 +5354,671 @@ mod tests {
         assert_eq!(first["excluded"]["events"], 5);
         assert_eq!(first["excluded"]["unknown_sessions"], 2);
         assert_eq!(first["excluded"]["unknown_events"], 4);
+    }
+
+    fn golden_usage(
+        input: u64,
+        output: u64,
+        cache_read: u64,
+        cache_write: u64,
+        reasoning: Option<u64>,
+        partial: bool,
+    ) -> UsageVector {
+        let mut unknown = std::collections::BTreeMap::new();
+        if let Some(reasoning) = reasoning {
+            unknown.insert(
+                "reasoning".to_string(),
+                crate::domain::tokens::TokenCount::new(reasoning),
+            );
+        }
+        let coverage = if partial {
+            CoverageCompleteness::partial([crate::evidence::ComponentKind::new("cache-write")])
+        } else {
+            CoverageCompleteness::Complete
+        };
+        UsageVector::new(
+            crate::domain::tokens::KnownTokenVector::new(
+                crate::domain::tokens::InputTokens::new(input),
+                crate::domain::tokens::OutputTokens::new(output),
+                crate::domain::tokens::CacheReadTokens::new(cache_read),
+                crate::domain::tokens::CacheWriteTokens::new(cache_write),
+            ),
+            unknown,
+            coverage,
+            crate::evidence::EvidenceQuality::Measured,
+        )
+    }
+
+    fn golden_group(key: &str, usage: UsageVector) -> SpendGroup {
+        let manifest = crate::domain::provenance::ProvenanceManifest::new(
+            [],
+            [],
+            crate::domain::provenance::QuerySemantics::new("spend", "golden"),
+        );
+        SpendGroup::new(
+            crate::logging::LogicalName::new(key),
+            usage,
+            crate::evidence::Provenance::new([] as [String; 0]),
+            crate::domain::provenance::DerivationId::from_manifest(&manifest),
+        )
+    }
+
+    fn golden_report(
+        since: &str,
+        until: &str,
+        grouping: Vec<crate::report::SpendGrouping>,
+        groups: Vec<SpendGroup>,
+        files_read: u64,
+        events_in_window: u64,
+    ) -> SpendReport {
+        SpendReport::new(
+            crate::report::ReportMetadata::new(
+                UtcTimestamp::from_unix_nanos(1_000),
+                UtcTimestamp::from_unix_nanos(1_000),
+                crate::report::LedgerGeneration::new(1),
+                Some(crate::report::IngestionGeneration::new(148)),
+            ),
+            crate::domain::time::UtcDate::parse(since).unwrap(),
+            crate::domain::time::UtcDate::parse(until).unwrap(),
+            groups,
+            Vec::new(),
+            crate::report::IngestSummary {
+                files_read,
+                events_in_window,
+                ..Default::default()
+            },
+        )
+        .with_grouping(grouping)
+    }
+
+    fn single_golden_report() -> SpendReport {
+        golden_report(
+            "2026-09-01",
+            "2026-09-08",
+            vec![crate::report::SpendGrouping::Day],
+            vec![
+                golden_group(
+                    "day=2026-09-01",
+                    golden_usage(2_100_000, 310_000, 38_200_000, 900_000, Some(12_000), false),
+                ),
+                golden_group(
+                    "day=2026-09-02",
+                    golden_usage(
+                        3_660_000,
+                        373_600,
+                        75_060_000,
+                        1_400_000,
+                        Some(23_200),
+                        false,
+                    ),
+                ),
+                golden_group(
+                    "day=2026-09-03",
+                    golden_usage(
+                        3_660_000,
+                        373_600,
+                        75_060_000,
+                        1_400_000,
+                        Some(23_200),
+                        false,
+                    ),
+                ),
+                golden_group(
+                    "day=2026-09-04",
+                    golden_usage(
+                        3_660_000,
+                        373_600,
+                        75_060_000,
+                        1_400_000,
+                        Some(23_200),
+                        false,
+                    ),
+                ),
+                golden_group(
+                    "day=2026-09-05",
+                    golden_usage(
+                        3_660_000,
+                        373_600,
+                        75_060_000,
+                        1_400_000,
+                        Some(23_200),
+                        false,
+                    ),
+                ),
+                golden_group(
+                    "day=2026-09-06",
+                    golden_usage(
+                        3_660_000,
+                        373_600,
+                        75_060_000,
+                        1_400_000,
+                        Some(23_200),
+                        false,
+                    ),
+                ),
+                golden_group(
+                    "day=2026-09-07",
+                    golden_usage(
+                        11_000_000,
+                        722_000,
+                        198_500_000,
+                        3_300_000,
+                        Some(82_000),
+                        true,
+                    ),
+                ),
+            ],
+            8,
+            1_085,
+        )
+    }
+
+    fn nested_golden_report() -> SpendReport {
+        let max_children = vec![
+            golden_group(
+                "account=max / day=2026-09-01",
+                golden_usage(2_100_000, 310_000, 38_200_000, 900_000, None, false),
+            ),
+            golden_group(
+                "account=max / day=2026-09-02",
+                golden_usage(10_900_000, 412_000, 160_300_000, 2_400_000, None, false),
+            ),
+        ];
+        let codex_children = vec![golden_group(
+            "account=codex / day=2026-09-01",
+            golden_usage(1_000_000, 70_000, 4_000_000, 800_000, None, false),
+        )];
+        golden_report(
+            "2026-09-01",
+            "2026-09-03",
+            vec![
+                crate::report::SpendGrouping::Account,
+                crate::report::SpendGrouping::Day,
+            ],
+            vec![
+                golden_group(
+                    "account=max",
+                    golden_usage(13_000_000, 722_000, 198_500_000, 3_300_000, None, false),
+                )
+                .with_children(max_children),
+                golden_group(
+                    "account=codex",
+                    golden_usage(1_000_000, 70_000, 4_000_000, 800_000, None, false),
+                )
+                .with_children(codex_children),
+            ],
+            8,
+            1_085,
+        )
+    }
+
+    fn partial_golden_report() -> SpendReport {
+        golden_report(
+            "2026-09-01",
+            "2026-09-02",
+            vec![crate::report::SpendGrouping::Day],
+            vec![golden_group(
+                "day=2026-09-01",
+                golden_usage(11_000, 722_000, 198_500_000, 3_300_000, Some(82_000), true),
+            )],
+            2,
+            3,
+        )
+    }
+
+    fn narrow_golden_report() -> SpendReport {
+        golden_report(
+            "2026-09-01",
+            "2026-09-02",
+            vec![crate::report::SpendGrouping::Day],
+            vec![golden_group(
+                "day=2026-09-01-with-a-very-long-group-key",
+                golden_usage(
+                    11_000_000,
+                    722_000,
+                    198_500_000,
+                    3_300_000,
+                    Some(82_000),
+                    false,
+                ),
+            )],
+            1,
+            1,
+        )
+    }
+
+    fn normalized_golden(text: &str) -> String {
+        text.lines()
+            .map(str::trim_end)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn assert_spend_golden(name: &str, rendered: String, expected: &str) {
+        assert!(
+            rendered.lines().all(|line| line.chars().count() == 80),
+            "{name} box line is not 80 columns:\n{rendered}"
+        );
+        assert_eq!(
+            normalized_golden(&rendered),
+            expected.trim_end(),
+            "{name} spend golden changed"
+        );
+    }
+
+    #[test]
+    fn spend_single_box_golden_matches_the_seven_day_fixture() {
+        assert_spend_golden(
+            "single",
+            render_spend_report(&single_golden_report()),
+            include_str!("../../tests/fixtures/presentation/spend_box_single.txt"),
+        );
+    }
+
+    #[test]
+    fn spend_nested_box_golden_matches_the_two_account_fixture() {
+        assert_spend_golden(
+            "nested",
+            render_spend_report(&nested_golden_report()),
+            include_str!("../../tests/fixtures/presentation/spend_box_nested.txt"),
+        );
+    }
+
+    #[test]
+    fn spend_partial_box_golden_matches_the_marker_fixture() {
+        assert_spend_golden(
+            "partial",
+            render_spend_report(&partial_golden_report()),
+            include_str!("../../tests/fixtures/presentation/spend_box_partial.txt"),
+        );
+    }
+
+    #[test]
+    fn spend_narrow_box_golden_matches_the_column_drop_fixture() {
+        assert_spend_golden(
+            "narrow",
+            render_spend_box_at_width(&narrow_golden_report(), Style::plain(), 60),
+            include_str!("../../tests/fixtures/presentation/spend_box_narrow.txt"),
+        );
+    }
+
+    #[test]
+    fn spend_command_docs_show_the_box_example() {
+        let docs = include_str!("../../docs/commands.md");
+        let golden = include_str!("../../tests/fixtures/presentation/spend_box_single.txt");
+        assert!(docs.contains("Text output is a bordered table."));
+        // The documented box is the single golden verbatim, so the example cannot
+        // drift from what the renderer prints.
+        assert!(
+            docs.contains(&format!("```text\n{golden}")),
+            "docs/commands.md must show the single spend golden verbatim"
+        );
+    }
+
+    #[test]
+    fn spend_key_truncation_and_column_drop_order_are_stable() {
+        let narrow = narrow_golden_report();
+        let at_80 = render_spend_box_at_width(&single_golden_report(), Style::plain(), 80);
+        let at_70 = render_spend_box_at_width(&narrow, Style::plain(), 70);
+        let at_60 = render_spend_box_at_width(&narrow, Style::plain(), 60);
+
+        assert!(at_80.contains("reasoning"));
+        assert!(at_70.contains("reasoning column hidden: width"));
+        assert!(!at_70.contains("cache write column hidden: width"));
+        assert!(at_60.contains("reasoning column hidden: width"));
+        assert!(at_60.contains("cache write column hidden: width"));
+        assert!(at_60.contains("2026-09-01-with-a-very-…"));
+    }
+
+    #[test]
+    fn spend_count_boundaries_are_promoted_before_the_suffix_is_selected() {
+        assert_eq!(format_spend_count(9_999), "10.0k");
+        assert_eq!(format_spend_count(10_000), "10.0k");
+        assert_eq!(format_spend_count(0), "0");
+        assert_eq!(format_spend_count(802), "802");
+        assert_eq!(format_spend_count(4_370), "4.4k");
+        assert_eq!(format_spend_count(999_999), "1.0M");
+        assert_eq!(format_spend_count(2_100_000), "2.1M");
+        assert_eq!(format_spend_count(9_999_949), "10.0M");
+        assert_eq!(format_spend_count(9_999_999), "10.0M");
+        assert_eq!(format_spend_count(65_000_000), "65.0M");
+        assert_eq!(format_spend_count(198_471_956), "198.5M");
+    }
+
+    /// The whitespace-separated cells of the boxed row whose first cell is
+    /// `label`, so an assertion compares whole cells rather than substrings.
+    fn spend_row_cells(text: &str, label: &str) -> Vec<String> {
+        text.lines()
+            .map(|line| line.trim_matches(|c: char| c == '\u{2502}' || c == ' '))
+            .find(|inner| inner.starts_with(label))
+            .map(|inner| {
+                inner
+                    .strip_prefix(label)
+                    .unwrap_or(inner)
+                    .split_whitespace()
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_else(|| panic!("no spend row labelled {label}: {text}"))
+    }
+
+    fn assert_every_spend_line_is_80_wide(text: &str) {
+        for line in text.lines() {
+            assert_eq!(
+                line.chars().count(),
+                80,
+                "a spend box line left the 80-column box: {line}\n{text}"
+            );
+        }
+    }
+
+    /// Observed in e2e 028: a column holding a 1.0M row once printed a
+    /// 20-token neighbour as `0.0M`. Every cell goes through one rule now.
+    #[test]
+    fn spend_small_counts_keep_their_own_unit_beside_large_ones() {
+        let report = golden_report(
+            "2026-08-25",
+            "2026-08-26",
+            vec![crate::report::SpendGrouping::Account],
+            vec![
+                golden_group(
+                    "account=research",
+                    golden_usage(20, 1_000_000, 0, 0, None, false),
+                ),
+                golden_group(
+                    "account=work",
+                    golden_usage(1_000_000, 20_000, 0, 0, None, false),
+                ),
+            ],
+            1,
+            2,
+        );
+        let text = render_spend_report(&report);
+        assert_eq!(
+            spend_row_cells(&text, "research"),
+            ["20", "1.0M", "0", "0"],
+            "{text}"
+        );
+        assert_eq!(
+            spend_row_cells(&text, "work"),
+            ["1.0M", "20.0k", "0", "0"],
+            "{text}"
+        );
+    }
+
+    /// Observed in the partial golden: the row printed `11k` and the total
+    /// `11.0k` for the same count. A value renders one way wherever it sits.
+    #[test]
+    fn spend_row_and_total_render_the_same_value_the_same_way() {
+        let text = render_spend_report(&partial_golden_report());
+        let row = spend_row_cells(&text, "2026-09-01");
+        let total = spend_row_cells(&text, "total");
+        assert_eq!(row[..5], total[..5], "{text}");
+        assert_eq!(total, ["11.0k", "722.0k", "198.5M", "3.3M", "82.0k"]);
+    }
+
+    /// Observed in e2e 007 step 1: grouping by day, session, project and
+    /// repository showed only the repository, so every row read
+    /// `unknown-repository`. The label now carries every inner dimension.
+    #[test]
+    fn spend_rows_keep_every_inner_dimension_of_a_deep_grouping() {
+        let leaf = |session: &str, input: u64| {
+            golden_group(
+                &format!(
+                    "day=2026-08-25 / session={session} / project=unknown-project / repository=unknown-repository"
+                ),
+                golden_usage(input, 10, 0, 0, None, false),
+            )
+        };
+        let branch = |key: &str, input: u64, children: Vec<SpendGroup>| {
+            golden_group(key, golden_usage(input, 10, 0, 0, None, false)).with_children(children)
+        };
+        let day = branch(
+            "day=2026-08-25",
+            3_000,
+            vec![
+                branch(
+                    "day=2026-08-25 / session=claude-code:s-e2e-0",
+                    1_000,
+                    vec![branch(
+                        "day=2026-08-25 / session=claude-code:s-e2e-0 / project=unknown-project",
+                        1_000,
+                        vec![leaf("claude-code:s-e2e-0", 1_000)],
+                    )],
+                ),
+                branch(
+                    "day=2026-08-25 / session=claude-code:s-e2e-1",
+                    2_000,
+                    vec![branch(
+                        "day=2026-08-25 / session=claude-code:s-e2e-1 / project=unknown-project",
+                        2_000,
+                        vec![leaf("claude-code:s-e2e-1", 2_000)],
+                    )],
+                ),
+            ],
+        );
+        let report = golden_report(
+            "2026-08-25",
+            "2026-08-27",
+            vec![
+                crate::report::SpendGrouping::Day,
+                crate::report::SpendGrouping::Session,
+                crate::report::SpendGrouping::Project,
+                crate::report::SpendGrouping::Repository,
+            ],
+            vec![day],
+            1,
+            2,
+        );
+        let text = render_spend_report(&report);
+        assert!(text.contains("day · 2026-08-25"), "{text}");
+        // The header sits on the same per-segment grid, so its first segment
+        // is padded to the widest session value.
+        assert!(text.contains("· project · repository"), "{text}");
+        // The `unknown-*` sentinels print as `unknown` in the text table while
+        // the group key keeps the full bucket name for the JSON and filters.
+        assert!(
+            text.contains("│  claude-code:s-e2e-0 · unknown · unknown"),
+            "{text}"
+        );
+        assert!(
+            text.contains("│  claude-code:s-e2e-1 · unknown · unknown"),
+            "{text}"
+        );
+        assert!(!text.contains("unknown-project"), "{text}");
+        assert!(!text.contains("unknown-repository"), "{text}");
+        assert_every_spend_line_is_80_wide(&text);
+    }
+
+    /// Each `·`-separated segment of a multi-segment label is padded to the
+    /// widest value of that segment, so the separators of every row sit at
+    /// identical character offsets.
+    #[test]
+    fn spend_multi_segment_labels_align_their_separators() {
+        let leaf = |key: &str| golden_group(key, golden_usage(1_000, 10, 0, 0, None, false));
+        let report = golden_report(
+            "2026-08-25",
+            "2026-08-27",
+            vec![
+                crate::report::SpendGrouping::Day,
+                crate::report::SpendGrouping::Session,
+                crate::report::SpendGrouping::Project,
+            ],
+            vec![golden_group("day=2026-08-25", golden_usage(3_000, 10, 0, 0, None, false))
+                .with_children(vec![
+                    leaf("day=2026-08-25 / session=a / project=unknown-project"),
+                    leaf(
+                        "day=2026-08-25 / session=a-much-longer-session / project=unknown-project",
+                    ),
+                ])],
+            1,
+            2,
+        );
+        let text = render_spend_report(&report);
+        let rows = text
+            .lines()
+            .filter(|line| line.contains('·') && line.contains("unknown"))
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 2, "{text}");
+        let offsets = |line: &str| {
+            line.char_indices()
+                .filter_map(|(index, c)| (c == '·').then_some(index))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(offsets(rows[0]), offsets(rows[1]), "{text}");
+        // The short session is padded to the long one rather than joined
+        // bare: no row shows the unpadded `a ·` shape.
+        assert!(!rows[0].contains("│  a ·"), "{text}");
+        assert!(
+            rows[1].contains("a-much-longer-session · unknown"),
+            "{text}"
+        );
+        assert_every_spend_line_is_80_wide(&text);
+    }
+
+    /// A section whose rows have one segment renders with no padding beyond
+    /// the column the cells already share: the label prints verbatim.
+    #[test]
+    fn spend_single_segment_labels_carry_no_padding() {
+        let row = SpendTableRow {
+            label_segments: vec!["2026-09-01".to_string()],
+            known: [1, 2, 3, 4],
+            reasoning: None,
+            valuation: None,
+            credits: None,
+            partial: false,
+            dim: false,
+            details: Vec::new(),
+        };
+        let header = vec!["day".to_string()];
+        let sections = vec![SpendTableSection {
+            title: None,
+            rows: vec![row.clone()],
+        }];
+        assert_eq!(spend_segment_widths(&header, &sections), vec![10]);
+        assert_eq!(
+            spend_format_label_segments(&row.label_segments, &[10]),
+            "2026-09-01"
+        );
+    }
+
+    /// The five `unknown-*` sentinel buckets print as `unknown` in the text
+    /// table; any other value prints verbatim.
+    #[test]
+    fn spend_unknown_sentinels_render_as_unknown() {
+        for sentinel in [
+            UNKNOWN_ACCOUNT_LABEL,
+            UNKNOWN_HARNESS_LABEL,
+            UNKNOWN_MODEL_LABEL,
+            UNKNOWN_PROJECT,
+            UNKNOWN_REPOSITORY,
+        ] {
+            assert_eq!(
+                spend_segment_display_value(sentinel),
+                "unknown",
+                "{sentinel}"
+            );
+        }
+        assert_eq!(spend_segment_display_value("primary"), "primary");
+        assert_eq!(
+            spend_segment_display_value("agent-usage-book"),
+            "agent-usage-book"
+        );
+    }
+
+    /// Observed in e2e 017 and 028: a credits refusal or a window-equivalent
+    /// detail repeated the full group key and ran past the right rail. Detail
+    /// lines now name only the value and wrap inside the box.
+    #[test]
+    fn spend_detail_lines_wrap_inside_the_box_without_the_group_key() {
+        let refusal = Derivation::unavailable(
+            [crate::evidence::RequiredFact::new(
+                "unknown component: tool_use_tokens reported by a harness this cost model has never priced",
+            )],
+            crate::evidence::Provenance::new(["cost-model:golden".to_string()]),
+        )
+        .expect("a named missing fact");
+        let mut report = golden_report(
+            "2026-09-01",
+            "2026-09-02",
+            vec![crate::report::SpendGrouping::Session],
+            vec![
+                golden_group(
+                    "session=claude-code:s-credits-unknown",
+                    golden_usage(1_000, 200, 0, 0, None, false),
+                )
+                .with_credits(refusal),
+            ],
+            1,
+            1,
+        );
+        report.stale_rate_card_note = Some(
+            "rate card review is due (configured review-due date 2026-08-31 has passed)"
+                .to_string(),
+        );
+        let text = render_spend_report(&report);
+        assert_every_spend_line_is_80_wide(&text);
+        assert!(!text.contains("session=claude-code"), "{text}");
+        let inner = text
+            .lines()
+            .map(|line| line.trim_matches(|c: char| c == '\u{2502}' || c == ' '))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(inner.contains("never priced"), "{text}");
+        assert!(inner.contains("2026-08-31 has passed)"), "{text}");
+    }
+
+    /// The legend describes the marker; it does not guess why coverage is
+    /// incomplete, which the old "day still in progress" did for past days.
+    #[test]
+    fn spend_partial_legend_names_the_marker_without_a_cause() {
+        let text = render_spend_report(&partial_golden_report());
+        assert!(
+            text.contains("◐ partial: coverage incomplete for this row"),
+            "{text}"
+        );
+        assert!(!text.contains("still in progress"), "{text}");
+    }
+
+    /// A terminal wider than the box must not let the table outgrow the box:
+    /// columns are dropped against the narrower of the two.
+    #[test]
+    fn spend_columns_drop_against_the_box_when_the_terminal_is_wider() {
+        let text = render_spend_box_at_width(&narrow_golden_report(), Style::plain(), 200);
+        assert!(text.contains("reasoning column hidden: width"), "{text}");
+        assert_every_spend_line_is_80_wide(&text);
+    }
+
+    /// `--value api-list` keeps exact integers in every count cell.
+    #[test]
+    fn spend_valued_report_prints_exact_counts() {
+        let valuation = ValuationOutcome::Complete(crate::valuation::ApiListPriceEquivalent::new(
+            Money::<Usd>::from_micros(450_000),
+        ));
+        let report = golden_report(
+            "2026-09-01",
+            "2026-09-02",
+            vec![crate::report::SpendGrouping::Day],
+            vec![
+                golden_group(
+                    "day=2026-09-01",
+                    golden_usage(100_000, 12_345_678, 0, 0, None, false),
+                )
+                .with_valuation(Some(valuation)),
+            ],
+            1,
+            1,
+        );
+        let text = render_spend_report(&report);
+        assert_eq!(
+            spend_row_cells(&text, "2026-09-01"),
+            ["100000", "12345678", "0", "0", "0.45"],
+            "{text}"
+        );
+        assert_eq!(
+            spend_row_cells(&text, "total"),
+            ["100000", "12345678", "0", "0", "0.45"],
+            "{text}"
+        );
     }
 }

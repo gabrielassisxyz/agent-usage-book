@@ -27,6 +27,7 @@
 
 use std::collections::BTreeSet;
 
+use agent_usage_book::attribution::segment::ClaimResolutionCounts;
 use agent_usage_book::config::CoverageFloor;
 use agent_usage_book::coverage::CoverageReport as EngineCoverageReport;
 use agent_usage_book::domain::attempt::AttemptId;
@@ -50,11 +51,11 @@ use agent_usage_book::logging::LogicalName;
 use agent_usage_book::report::coverage::CoverageFailureTally;
 use agent_usage_book::report::{
     CalibrateReport, CoverageAccount, CoverageReport, CoverageThreshold, ExportReport,
-    IngestSummary, LedgerGeneration, MeterAccount, MeterReadingProvenance, NowReport,
-    ProjectionReadState, ProvenanceGraph, ProvenanceNode, ReportField, ReportMetadata, SharePpm,
-    SpendDiagnostic, SpendDiagnosticProvenance, SpendGroup, SpendGroupCreditsProvenance,
-    SpendGroupProvenance, SpendGroupWindowEquivalentProvenance, SpendReport, StatusReport,
-    TaskOverheadBucket, TaskOverheadReport, TaskReport, Unit, ValueArithmetic,
+    IngestSummary, LedgerGeneration, MeterAccount, MeterReadingProvenance, ProjectionReadState,
+    ProvenanceGraph, ProvenanceNode, ReportField, ReportMetadata, SharePpm, SpendDiagnostic,
+    SpendDiagnosticProvenance, SpendGroup, SpendGroupCreditsProvenance, SpendGroupProvenance,
+    SpendGroupWindowEquivalentProvenance, SpendReport, StatusReport, TaskOverheadBucket,
+    TaskOverheadReport, TaskReport, Unit, ValueArithmetic, WindowEquivalentBasis,
     WindowEquivalentDerivation, WindowEquivalentValue,
 };
 use agent_usage_book::store::export::ExportKey;
@@ -251,36 +252,6 @@ fn status_case() -> SeededCommand {
     }
 }
 
-fn now_case() -> SeededCommand {
-    let account_name = LogicalName::new("primary");
-    let reading_node = node(
-        &["meter-obs-101"],
-        None,
-        "by-account",
-        "now",
-        1,
-        1,
-        ValueArithmetic::Direct,
-    );
-    let accounts = vec![MeterAccount::new(
-        account_name.clone(),
-        Freshness::Fresh {
-            observed: observed_reading(400_000),
-            latest_attempt: AttemptId::new(2),
-        },
-    )];
-    let report = NowReport::new(
-        test_metadata(),
-        accounts,
-        vec![MeterReadingProvenance::new(account_name, reading_node)],
-    );
-    SeededCommand {
-        name: "now",
-        expected: accounts_expected_fields(&report.accounts),
-        graph: report.provenance,
-    }
-}
-
 fn spend_case() -> SeededCommand {
     let parent_key = LogicalName::new("2026-08-26 claude-code");
     let child_key = LogicalName::new("2026-08-26 claude-code project=aub");
@@ -381,7 +352,9 @@ fn spend_case() -> SeededCommand {
                 PercentagePoints::new(20).unwrap(),
             )
             .unwrap(),
-            calibration_id: WindowCalibrationId::new("cal-window-2026-08"),
+            basis: WindowEquivalentBasis::Calibration(WindowCalibrationId::new(
+                "cal-window-2026-08",
+            )),
             coverage: CoverageCompleteness::Complete,
             quality: EvidenceQuality::Measured,
             provenance: Provenance::new(["cal-window-2026-08".to_string()]),
@@ -582,6 +555,7 @@ fn task_case() -> SeededCommand {
             Provenance::new(["cost-model-anthropic-messages-v1".to_string()]),
         )),
         vec![],
+        ClaimResolutionCounts::default(),
         usage_node,
         credits_node,
     );
@@ -638,7 +612,6 @@ fn task_overhead_case() -> SeededCommand {
 fn seeded_commands() -> Vec<SeededCommand> {
     vec![
         status_case(),
-        now_case(),
         spend_case(),
         coverage_case(),
         export_case(),

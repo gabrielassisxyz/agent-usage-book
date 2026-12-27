@@ -132,14 +132,15 @@ case_assertions() {
     # percentage-point total; the two known account children each convert.
     assert_exit 0 6
     assert_stdout_contains 6 "converted to window-equivalent percentage points for five_hour"
-    assert_stdout_contains 6 "day=2026-08-25  input 1500000 tokens"
-    assert_stdout_contains 6 "day=2026-08-25 / account=work"
-    assert_stdout_contains 6 "window equivalent [3.0000, 3.0000] percentage points"
-    assert_stdout_contains 6 "day=2026-08-25 / account=research"
-    assert_stdout_contains 6 "window equivalent [15.0000, 15.0000] percentage points"
-    assert_stdout_contains 6 "account=unknown-account"
-    assert_stdout_contains 6 "window equivalent unavailable: account attribution"
-    assert_stdout_contains 6 "3.00 credits"
+    assert_stdout_matches 6 "^│  total +1\\.5M +1\\.0M "
+    assert_stdout_contains 6 "│  day · 2026-08-25"
+    assert_stdout_matches 6 "^│  work +1\\.0M +0 "
+    assert_row_detail_contains 6 "^│  work " "window equivalent [3.0000, 3.0000] percentage points"
+    assert_row_detail_contains 6 "^│  work " "3.00 credits"
+    assert_stdout_matches 6 "^│  research +0 +1\\.0M "
+    assert_row_detail_contains 6 "^│  research " "window equivalent [15.0000, 15.0000] percentage points"
+    assert_stdout_matches 6 "^│  unknown +500\\.0k "
+    assert_row_detail_contains 6 "^│  unknown " "window equivalent unavailable: account attribution"
 
     assert_exit 0 7
     assert_json_field 7 "window_equivalent_window" "five_hour"
@@ -152,14 +153,17 @@ case_assertions() {
     assert_stdout_contains 7 '"arithmetic":"converted from credits to percentage_points"'
 
     assert_exit 0 8
-    assert_stdout_contains 8 "window equivalent unavailable: active calibration for provider anthropic and window thirty_day"
+    assert_row_detail_contains 8 "^│  research " "window equivalent unavailable: active calibration for provider anthropic and window thirty_day"
     assert_stdout_contains 8 "credits"
-    assert_stdout_contains 8 "tokens"
+    assert_stdout_contains 8 "input"
 
-    assert_exit 0 9
+    # A calibration that does not apply to the active cost model is not
+    # current, so the refusal exits in the not-current class (aub-ov2f). It is
+    # judged against the active model before any conversion (aub-fdh3), so the
+    # refusal names the health rather than each mismatched fact.
+    assert_exit 6 9
     assert_json_field 9 "groups[0].window_equivalent.status" "unavailable"
-    assert_stdout_contains 9 "billing semantics match calibration"
-    assert_stdout_contains 9 "cost model matches calibration"
+    assert_stdout_contains 9 "current calibration for provider anthropic and window seven_day: calibration health is inapplicable"
 
     assert_exit 0 10
     assert_stdout_contains 10 "calibration five_hour-fixture-calibration-2 active for window five_hour"

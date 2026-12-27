@@ -79,6 +79,11 @@ impl CalibrationLifecycleEventId {
     pub const fn value(self) -> i64 {
         self.0
     }
+
+    /// Wraps an event rowid read from either lifecycle table.
+    pub(crate) const fn from_raw(value: i64) -> Self {
+        Self(value)
+    }
 }
 
 /// The semantic identifier of a calibration experiment.
@@ -569,6 +574,21 @@ impl WindowCalibration {
     }
 }
 
+/// The instant a calibration's configured review horizon passes (`aub-6omr`,
+/// PLAN.md 23.9): `fit_timestamp + review_after`, where `review_after` is the
+/// resolved `calibration.review_after` config value the caller passes in. A
+/// config key rather than a stored column, so one value covers every
+/// calibration and it changes without a migration. `valid_until` is the
+/// physical-world validity of the witness, not a review horizon, so it is not
+/// used here. Saturates rather than wraps on a horizon no clock will reach,
+/// following the timestamp-plus-duration precedent elsewhere in this tree.
+pub fn review_due_at(
+    calibration: &WindowCalibration,
+    review_after: MonotonicDuration,
+) -> UtcTimestamp {
+    crate::calibration::health::review_instant(calibration.fit_timestamp(), review_after)
+}
+
 /// One activation or supersession event on a calibration result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CalibrationEventKind {
@@ -577,20 +597,49 @@ pub enum CalibrationEventKind {
 }
 
 impl CalibrationEventKind {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Activation => "activation",
             Self::Supersession => "supersession",
         }
     }
 
-    fn from_kind_label(label: &str) -> Result<Self, Error> {
+    pub(crate) fn from_kind_label(label: &str) -> Result<Self, Error> {
         match label {
             "activation" => Ok(Self::Activation),
             "supersession" => Ok(Self::Supersession),
             other => Err(Error::Store(format!(
                 "unknown calibration event kind '{other}'"
             ))),
+        }
+    }
+}
+
+/// The calibration active in one scope, in whichever shape it was recorded.
+///
+/// A scalar calibration converts credits into percentage points; a per-kind one
+/// relates each token kind to meter movement directly and carries no
+/// credits-per-point coefficient at all. Every consumer matches both arms, so a
+/// reader that can only use a scalar says so rather than reading a per-kind
+/// calibration as if the scope were uncalibrated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActiveCalibration {
+    Scalar(WindowCalibration),
+    PerKind(crate::store::calibration_multivariate_result::MultivariateCalibration),
+}
+
+impl ActiveCalibration {
+    pub fn id(&self) -> &WindowCalibrationId {
+        match self {
+            Self::Scalar(calibration) => calibration.id(),
+            Self::PerKind(calibration) => &calibration.id,
+        }
+    }
+
+    pub fn scope(&self) -> CalibrationScope {
+        match self {
+            Self::Scalar(calibration) => calibration.scope(),
+            Self::PerKind(calibration) => calibration.scope(),
         }
     }
 }
@@ -1559,7 +1608,9 @@ pub fn activate(
 
     let recorded = RecordedValidation {
         policy_version: calibration.activation_policy_version().to_string(),
-        held_out_residual: calibration.out_of_sample_residual(),
+        held_out_residual: calibration
+            .out_of_sample_residual()
+            .map(crate::calibration::activation::HeldOutResidual::Credits),
         condition_number: calibration.condition_number(),
         fitting_evidence: calibration.fitting_evidence(),
         validation_evidence: calibration.validation_evidence(),
@@ -1568,39 +1619,13 @@ pub fn activate(
 
     let scope = calibration.scope();
     let active_before = load_active_at_in(&tx, &scope, instant_before(event_at))?;
-
-    match (active_before.as_ref(), supersedes) {
-        (None, None) => {}
-        (None, Some(named)) => {
-            return Err(Error::Store(format!(
-                "first activation of '{}' in its scope names predecessor '{}', which is not active",
-                id.as_str(),
-                named.as_str()
-            )));
-        }
-        (Some(active), None) => {
-            return Err(Error::Store(format!(
-                "activation of '{}' must supersede the active calibration '{}'",
-                id.as_str(),
-                active.id().as_str()
-            )));
-        }
-        (Some(active), Some(named)) => {
-            if active.id() != named {
-                return Err(Error::Store(format!(
-                    "activation of '{}' supersedes '{}' but '{}' is active in that scope",
-                    id.as_str(),
-                    named.as_str(),
-                    active.id().as_str()
-                )));
-            }
-            if id == named {
-                return Err(Error::Store(format!(
-                    "activation of '{}' would supersede itself",
-                    id.as_str()
-                )));
-            }
-        }
+    check_predecessor(active_before.as_ref(), id, supersedes)?;
+    if let Some(ActiveCalibration::PerKind(active)) = &active_before {
+        return Err(Error::Store(format!(
+            "activation of scalar calibration '{}' would supersede the per-kind calibration '{}', and the scalar lifecycle cannot name a per-kind predecessor yet; tracked by {SCALAR_SUPERSEDES_PER_KIND_BEAD}",
+            id.as_str(),
+            active.id.as_str()
+        )));
     }
 
     let result_db_id = resolve_result_db_id(&tx, id)?;
@@ -1643,46 +1668,138 @@ pub fn activate(
     Ok(CalibrationLifecycleEventId(event_id))
 }
 
+/// The bead that owns letting a scalar activation supersede an active
+/// per-kind calibration.
+const SCALAR_SUPERSEDES_PER_KIND_BEAD: &str = "aub-scalar-supersedes-per-kind-ufpq";
+
+/// The predecessor rule every activation obeys, whichever shape it activates:
+/// the first activation in a scope names no predecessor, and every later one
+/// names the calibration active just before it, never itself.
+pub(crate) fn check_predecessor(
+    active_before: Option<&ActiveCalibration>,
+    id: &WindowCalibrationId,
+    supersedes: Option<&WindowCalibrationId>,
+) -> Result<(), Error> {
+    match (active_before, supersedes) {
+        (None, None) => Ok(()),
+        (None, Some(named)) => Err(Error::Store(format!(
+            "first activation of '{}' in its scope names predecessor '{}', which is not active",
+            id.as_str(),
+            named.as_str()
+        ))),
+        (Some(active), None) => Err(Error::Store(format!(
+            "activation of '{}' must supersede the active calibration '{}'",
+            id.as_str(),
+            active.id().as_str()
+        ))),
+        (Some(active), Some(named)) => {
+            if active.id() != named {
+                return Err(Error::Store(format!(
+                    "activation of '{}' supersedes '{}' but '{}' is active in that scope",
+                    id.as_str(),
+                    named.as_str(),
+                    active.id().as_str()
+                )));
+            }
+            if id == named {
+                return Err(Error::Store(format!(
+                    "activation of '{}' would supersede itself",
+                    id.as_str()
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
 /// The calibration active for `scope` as of knowledge instant `knowledge_time`: the
 /// result of the latest lifecycle event at or before that instant whose result sits
-/// in the scope. `None` before the scope's first activation.
+/// in the scope, read across the scalar and the per-kind lifecycle tables.
+/// `None` before the scope's first activation.
 pub fn load_active_at(
     conn: &Connection,
     scope: &CalibrationScope,
     knowledge_time: UtcTimestamp,
-) -> Result<Option<WindowCalibration>, Error> {
+) -> Result<Option<ActiveCalibration>, Error> {
     load_active_at_in(conn, scope, knowledge_time)
+}
+
+/// Which lifecycle table the latest event in a scope came from, and the row id
+/// of the result it activated.
+enum LatestActivation {
+    Scalar(i64),
+    PerKind(i64),
 }
 
 fn load_active_at_in(
     conn: &Connection,
     scope: &CalibrationScope,
     knowledge_time: UtcTimestamp,
-) -> Result<Option<WindowCalibration>, Error> {
-    let sql = format!(
-        "SELECT {RESULT_COLUMNS} FROM window_calibration_result
-         WHERE id = (
-            SELECT l.calibration_result_id
-            FROM calibration_lifecycle l
-            JOIN window_calibration_result r ON r.id = l.calibration_result_id
-            WHERE l.event_at <= ?1
-              AND r.provider = ?2 AND r.plan_tier = ?3 AND r.window_semantic_key = ?4
-            ORDER BY l.event_at DESC, l.id DESC
-            LIMIT 1
-         )"
-    );
-    conn.query_row(
-        &sql,
-        params![
-            knowledge_time.unix_nanos(),
-            scope.provider.as_str(),
-            scope.plan_tier.as_str(),
-            scope.window_semantic_key.as_str(),
-        ],
-        |row| result_from_row(row).map_err(store_error_to_sql),
-    )
-    .optional()
-    .map_err(|e| Error::Store(format!("cannot load the active calibration: {e}")))
+) -> Result<Option<ActiveCalibration>, Error> {
+    // A tie at one instant across the two tables is broken towards the
+    // per-kind event, so the answer is deterministic; the predecessor rule
+    // makes such a tie a chain fork the activation itself refuses.
+    let latest = conn
+        .query_row(
+            "SELECT shape, result_row FROM (
+                SELECT 0 AS shape, l.calibration_result_id AS result_row,
+                       l.event_at AS event_at, l.id AS event_row
+                FROM calibration_lifecycle l
+                JOIN window_calibration_result r ON r.id = l.calibration_result_id
+                WHERE l.event_at <= ?1
+                  AND r.provider = ?2 AND r.plan_tier = ?3 AND r.window_semantic_key = ?4
+                UNION ALL
+                SELECT 1, m.window_calibration_multivariate_result_id, m.event_at, m.id
+                FROM calibration_multivariate_lifecycle m
+                JOIN window_calibration_multivariate_result r
+                  ON r.id = m.window_calibration_multivariate_result_id
+                WHERE m.event_at <= ?1
+                  AND r.provider = ?2 AND r.plan_tier = ?3 AND r.window_semantic_key = ?4
+             )
+             ORDER BY event_at DESC, shape DESC, event_row DESC
+             LIMIT 1",
+            params![
+                knowledge_time.unix_nanos(),
+                scope.provider.as_str(),
+                scope.plan_tier.as_str(),
+                scope.window_semantic_key.as_str(),
+            ],
+            |row| {
+                let shape: i64 = row.get(0)?;
+                let result_row: i64 = row.get(1)?;
+                Ok(if shape == 0 {
+                    LatestActivation::Scalar(result_row)
+                } else {
+                    LatestActivation::PerKind(result_row)
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| Error::Store(format!("cannot load the active calibration: {e}")))?;
+    match latest {
+        None => Ok(None),
+        Some(LatestActivation::Scalar(row)) => conn
+            .query_row(
+                &format!("SELECT {RESULT_COLUMNS} FROM window_calibration_result WHERE id = ?1"),
+                params![row],
+                |row| result_from_row(row).map_err(store_error_to_sql),
+            )
+            .map(|calibration| Some(ActiveCalibration::Scalar(calibration)))
+            .map_err(|e| Error::Store(format!("cannot load the active calibration: {e}"))),
+        Some(LatestActivation::PerKind(row)) => {
+            // An activation event that names a per-kind row the lookup cannot return is a broken
+            // ledger, not an uncalibrated scope: answering None would let spend fall back to a
+            // rate-card estimate in silence. The scalar arm errors the same way.
+            match crate::store::calibration_multivariate_result::load_multivariate_result_by_row(
+                conn, row,
+            )? {
+                Some(calibration) => Ok(Some(ActiveCalibration::PerKind(calibration))),
+                None => Err(Error::Store(format!(
+                    "cannot load the active calibration: per-kind result row {row} is named by an activation but cannot be read"
+                ))),
+            }
+        }
+    }
 }
 
 /// The current-applicable calibration for `scope` as of `knowledge_time`:
@@ -1696,15 +1813,21 @@ fn load_active_at_in(
 /// no active calibration returns `None`; a scope whose active calibration
 /// is incomplete is an error, never a silent `None`, so the refusal cannot
 /// be mistaken for an uncalibrated window.
+///
+/// A per-kind calibration references no cost model, so the completeness rule
+/// has nothing to judge on it and it is returned as it is.
 pub fn load_current_applicable(
     conn: &Connection,
     scope: &CalibrationScope,
     knowledge_time: UtcTimestamp,
-) -> Result<Option<WindowCalibration>, Error> {
+) -> Result<Option<ActiveCalibration>, Error> {
     let Some(active) = load_active_at_in(conn, scope, knowledge_time)? else {
         return Ok(None);
     };
-    require_cost_model_complete(conn, &active)?;
+    match &active {
+        ActiveCalibration::Scalar(calibration) => require_cost_model_complete(conn, calibration)?,
+        ActiveCalibration::PerKind(_) => {}
+    }
     Ok(Some(active))
 }
 
@@ -1823,15 +1946,19 @@ fn resolve_result_db_id(conn: &Connection, id: &WindowCalibrationId) -> Result<i
 
 /// One nanosecond before `at`: the instant `load_active_at` reads to find the state a
 /// new event at `at` replaces.
-fn instant_before(at: UtcTimestamp) -> UtcTimestamp {
+pub(crate) fn instant_before(at: UtcTimestamp) -> UtcTimestamp {
     UtcTimestamp::from_unix_nanos(at.unix_nanos().saturating_sub(1))
 }
 
-/// Returns distinct calibration scopes that have ever had a result fitted.
+/// Returns distinct calibration scopes that have ever had a result fitted, of
+/// either shape.
 pub fn fitted_calibration_scopes(conn: &Connection) -> Result<Vec<CalibrationScope>, Error> {
     let mut statement = conn
         .prepare(
-            "SELECT DISTINCT provider, plan_tier, window_semantic_key FROM window_calibration_result",
+            "SELECT provider, plan_tier, window_semantic_key FROM window_calibration_result
+             UNION
+             SELECT provider, plan_tier, window_semantic_key
+             FROM window_calibration_multivariate_result",
         )
         .map_err(|e| Error::Store(format!("cannot list calibration scopes: {e}")))?;
     let rows = statement
@@ -2058,6 +2185,11 @@ pub fn load_passive_observations(
 }
 
 /// Counts distinct sessions overlapping with the given interval for an account.
+///
+/// A Codex subagent session with no markers of its own counts when its
+/// governing marker timeline (`aub-wvrw`) names the account: the first marked
+/// ancestor above it in the same source namespace. A session carrying markers
+/// of its own counts only by those markers, never by its parent.
 pub fn count_overlapping_sessions(
     conn: &Connection,
     account_id: AccountId,
@@ -2066,7 +2198,28 @@ pub fn count_overlapping_sessions(
     end_at: UtcTimestamp,
 ) -> Result<i64, Error> {
     conn.query_row(
-        "SELECT COUNT(DISTINCT sess.id)
+        "WITH RECURSIVE ancestry(child_source, child_native, ancestor_source, ancestor_native, depth) AS (
+            SELECT source, native_session_id, source, native_session_id, 0 FROM session
+            UNION ALL
+            SELECT ancestry.child_source, ancestry.child_native, s.source, s.native_session_id, ancestry.depth + 1
+            FROM ancestry
+            JOIN session cur ON cur.source = ancestry.ancestor_source AND cur.native_session_id = ancestry.ancestor_native
+            JOIN session s ON s.source = cur.source AND s.native_session_id = cur.parent_native_session_id
+            WHERE cur.parent_native_session_id IS NOT NULL
+              AND length(cur.parent_native_session_id) > 0
+              AND ancestry.depth < 50
+         ),
+         first_marked(child_source, child_native, min_depth) AS (
+            SELECT child_source, child_native, MIN(depth) FROM ancestry
+            WHERE depth > 0
+              AND EXISTS (
+                SELECT 1 FROM session_account_marker m
+                WHERE m.session_source = ancestry.ancestor_source
+                  AND m.session_native = ancestry.ancestor_native
+              )
+            GROUP BY child_source, child_native
+         )
+         SELECT COUNT(DISTINCT sess.id)
          FROM session sess
          WHERE sess.start <= ?2
            AND (sess.end IS NULL OR sess.end >= ?1)
@@ -2076,6 +2229,27 @@ pub fn count_overlapping_sessions(
                    WHERE m.session_source = sess.source
                      AND m.session_native = sess.native_session_id
                      AND (m.resolved_account_id = ?3 OR m.logical_account = ?4)
+               )
+               OR (
+                   NOT EXISTS (
+                       SELECT 1 FROM session_account_marker m0
+                       WHERE m0.session_source = sess.source
+                         AND m0.session_native = sess.native_session_id
+                   )
+                   AND EXISTS (
+                       SELECT 1 FROM ancestry
+                       JOIN first_marked fm ON fm.child_source = ancestry.child_source
+                         AND fm.child_native = ancestry.child_native
+                       WHERE ancestry.child_source = sess.source
+                         AND ancestry.child_native = sess.native_session_id
+                         AND ancestry.depth = fm.min_depth
+                         AND EXISTS (
+                           SELECT 1 FROM session_account_marker m
+                           WHERE m.session_source = ancestry.ancestor_source
+                             AND m.session_native = ancestry.ancestor_native
+                             AND (m.resolved_account_id = ?3 OR m.logical_account = ?4)
+                         )
+                   )
                )
                OR NOT EXISTS (SELECT 1 FROM session_account_marker)
            )",
@@ -2245,11 +2419,17 @@ pub fn list_all_results(conn: &Connection) -> Result<Vec<WindowCalibration>, Err
 
 /// Whether a later lifecycle event names this calibration as superseded: a
 /// calibration is retired exactly when another calibration's activation
-/// records it as the predecessor, never by editing a flag on its own row.
+/// records it as the predecessor, never by editing a flag on its own row. The
+/// successor may be scalar or per-kind.
 pub fn is_superseded(conn: &Connection, id: &WindowCalibrationId) -> Result<bool, Error> {
     conn.query_row(
         "SELECT EXISTS(
             SELECT 1 FROM calibration_lifecycle
+            WHERE supersedes_result_id = (
+                SELECT id FROM window_calibration_result WHERE calibration_id = ?1
+            )
+            UNION ALL
+            SELECT 1 FROM calibration_multivariate_lifecycle
             WHERE supersedes_result_id = (
                 SELECT id FROM window_calibration_result WHERE calibration_id = ?1
             )
@@ -2840,6 +3020,90 @@ mod tests {
         assert!(
             CoefficientUncertainty::new(ppp(1_000), ppp(500)).is_err(),
             "an inverted uncertainty interval is rejected too"
+        );
+    }
+
+    /// The review instant is the fit time plus the configured horizon
+    /// (`aub-6omr`): pinned at a known fit instant, with the planted negative
+    /// reading `valid_until` as the base instead.
+    #[test]
+    fn review_due_at_is_fit_timestamp_plus_the_configured_horizon() {
+        let cal = calibration("wc-review-due", interval(100, 300), 1_000, 900_000);
+        let horizon = MonotonicDuration::from_seconds(30 * 86_400);
+        assert_eq!(
+            review_due_at(&cal, horizon),
+            UtcTimestamp::from_unix_nanos(1_000 + 30 * 86_400 * 1_000_000_000)
+        );
+
+        // The planted negative: `valid_until` is the physical-world validity
+        // of the witness, not a review horizon, so basing the instant on it
+        // answers a different question and must not equal the pinned value.
+        let from_valid_until = UtcTimestamp::from_unix_nanos(
+            cal.validity()
+                .valid_until()
+                .unix_nanos()
+                .saturating_add(i64::try_from(horizon.as_nanos()).unwrap_or(i64::MAX)),
+        );
+        assert_ne!(review_due_at(&cal, horizon), from_valid_until);
+    }
+
+    /// A Codex subagent with no markers of its own counts as a second
+    /// consumer of its first marked ancestor's account (`aub-wvrw`), so a
+    /// passive window where a lane ran a subagent is not read as one session.
+    #[test]
+    fn a_subagent_without_markers_counts_under_its_parents_account() {
+        use crate::domain::ids::{NativeSessionId, SessionId, SourceNamespace};
+        use crate::sessions::{ProjectKey, RepositoryKey};
+        use crate::store::account::AccountId;
+        use crate::store::session::{NewSession, insert_session};
+        use crate::store::session_account_marker::{
+            EvidenceDesignation, MarkerSource, NewSessionAccountMarker, insert_marker,
+        };
+
+        let (_scratch, conn) = fixture_conn();
+        for (native, parent) in [("parent-1", None), ("child-1", Some("parent-1"))] {
+            insert_session(
+                &conn,
+                &NewSession {
+                    source: SourceNamespace::new("codex"),
+                    native_session_id: NativeSessionId::new(native),
+                    start: ts(0),
+                    end: None,
+                    project_key: ProjectKey::new("project-a"),
+                    repository_key: RepositoryKey::new("repository-a"),
+                    working_directory: None,
+                    parent_native_session_id: parent.map(NativeSessionId::new),
+                    run_id: None,
+                },
+            )
+            .unwrap();
+        }
+        insert_marker(
+            &conn,
+            &NewSessionAccountMarker {
+                session_id: SessionId::new(
+                    SourceNamespace::new("codex"),
+                    NativeSessionId::new("parent-1"),
+                ),
+                observed_at: ts(1),
+                source_ordering_key: None,
+                logical_account: "work".to_owned(),
+                resolved_account_id: None,
+                marker_source: MarkerSource::new("hook"),
+                run_id: None,
+                evidence_designation: EvidenceDesignation::ExplicitLauncherOrHook,
+            },
+        )
+        .unwrap();
+
+        let unknown_id = AccountId::new(-1);
+        assert_eq!(
+            count_overlapping_sessions(&conn, unknown_id, "work", ts(10), ts(20)).unwrap(),
+            2
+        );
+        assert_eq!(
+            count_overlapping_sessions(&conn, unknown_id, "personal", ts(10), ts(20)).unwrap(),
+            0
         );
     }
 }

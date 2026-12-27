@@ -45,6 +45,37 @@ exits non-zero only when it could not persist or operate at all. `aub coverage` 
 mechanism for alarming on a source that has failed for too long; the timer does not need
 to watch its own exit code for that.
 
+## Scheduling the alarm
+
+The sentence above names `aub coverage` as the alarm, and for a long time nothing
+scheduled it. That gap has a measured cost: the `opencode` account stopped authenticating
+on 2026-09-18 and was found on 2026-09-20, by somebody reading a series for an unrelated
+reason. Every layer behaved as designed while it happened, which is exactly why no layer
+raised it.
+
+- **systemd**: [`examples/scheduler/systemd/aub-coverage.service`](../examples/scheduler/systemd/aub-coverage.service)
+  and [`aub-coverage.timer`](../examples/scheduler/systemd/aub-coverage.timer), installed
+  the same way as the sampling pair. The service names an `OnFailure=` unit this
+  repository does not ship: what an alarm should do is the operator's decision, and the
+  exit class is what reaches it.
+- **cron**: [`examples/scheduler/cron/aub-coverage.cron`](../examples/scheduler/cron/aub-coverage.cron),
+  which discards stdout and leaves stderr alone. `aub coverage` prints its box on stdout
+  every run and the breach line on stderr, so that redirect turns cron's own mail into
+  the alarm without mailing an unread box every hour.
+
+**Detection latency, so the hourly cadence can be argued with rather than assumed.** With
+a five-minute sampling interval and the default authentication-backoff threshold of
+three, an account that starts refusing enters backoff about fifteen minutes after its
+first refusal. The doubling hold then costs roughly twelve attempts over the following
+hour, about four percent of a 288-attempt day, which is already under the 98% attempt
+floor. An hourly check therefore surfaces the condition within about two hours of the
+first refusal.
+
+`aub doctor` reports the same condition under `account-in-auth-backoff`, naming the
+account, its streak and the hold. It is a report and not a gate: `aub doctor` exits zero
+with checks failing, by contract, so it tells an operator who is already looking what is
+wrong. It cannot be the thing that makes them look.
+
 ## Scheduling the periodic restore drill
 
 A verified backup proves the archive is intact; it says nothing about whether the
@@ -69,6 +100,32 @@ A drill is expensive relative to a sample tick, since it restores a real archive
 reruns integrity and foreign-key checking rather than making one request, so the
 shipped cadence is monthly rather than minutely. `ARCHIVE` in both examples must name
 the same destination `aub backup` is scheduled to write.
+
+## Scheduling the backup
+
+`aub backup` runs on a schedule by default: install the backup pair and a
+fresh machine archives its ledger daily without further setup.
+
+- **systemd**: [`examples/scheduler/systemd/aub-backup.service`](../examples/scheduler/systemd/aub-backup.service)
+  and [`aub-backup.timer`](../examples/scheduler/systemd/aub-backup.timer), installed and
+  enabled the same way as the sampling timer above. The service runs
+  `aub backup --scheduled` and names an `OnFailure=` unit this repository
+  does not ship, the same arrangement as the coverage pair: what an alarm
+  should do is the operator's decision, and the exit class is what reaches it.
+  The timer is daily with a fifteen-minute randomized delay, which meets the
+  48h `review_after` default with one missed day of slack.
+- **cron**: [`examples/scheduler/cron/aub-backup.cron`](../examples/scheduler/cron/aub-backup.cron),
+  which runs the same command daily and discards stdout the way the drill
+  entry does, leaving stderr alone for the diagnostic log.
+
+One key disables the scheduled run without removing the unit:
+`backup.scheduled` (default `true`). `aub backup --scheduled` with
+`backup.scheduled = false` prints one line naming the key and exits zero,
+writing nothing; a manual `aub backup` ignores the key entirely. A scheduled
+run with no `backup.destination` configured is not a failure: it prints one
+line saying backups are not configured and exits zero, so a fresh
+installation does not fire its alarm every day for a feature it never set
+up. Every other failure keeps its usual exit class, so `OnFailure=` fires.
 
 ## The hook integration
 
@@ -111,7 +168,8 @@ launcher keybinding, at a copy of it with `ACCOUNT` filled in.
 4. Wire the session-start hook into whatever starts an agent session on this machine.
 5. `aub status` should move from `never observed` to a fresh reading within one sampling
    interval.
-6. Schedule `aub backup` by whatever means this machine already schedules periodic
-   jobs (PLAN.md section 38), then configure `[backup]` and `[drill]` in `aub.toml` and
-   install the drill timer or cron entry pointed at the same archive path. `doctor`
-   should report both ages once each has run once.
+6. Install the backup pair (`aub-backup.service` / `aub-backup.timer`, or the
+   cron entry) pointed at that path, then configure `[backup]` and `[drill]`
+   in `aub.toml` and install the drill timer or cron entry pointed at the
+   same archive path. `doctor` should report both ages once each has run
+   once.

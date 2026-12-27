@@ -6,8 +6,8 @@
 //! estimates.
 //!
 //! The three field vocabularies do not agree, and the differences are not
-//! cosmetic: pi reports `reasoning` separately and Claude Code does not, Codex
-//! splits cache into read and write while pi names them `cacheRead` and
+//! cosmetic: pi, Codex and opencode each report a reasoning count and Claude
+//! Code does not, Codex splits cache into read and write while pi names them `cacheRead` and
 //! `cacheWrite`, and Claude Code alone breaks cache creation down by ephemeral
 //! lifetime. A normalisation that silently drops a field it does not recognise
 //! understates the source it least understands, so every token class a source
@@ -15,6 +15,9 @@
 //! usage vector's unknown-component map. The one deliberate exception is the
 //! total: `total_tokens` / `totalTokens` is a derived sum, not a token class,
 //! and the token model deliberately has no total slot (see `domain::tokens`).
+//! The reasoning counts are the other exception, and each parser's doc says
+//! how its source's count relates to `output`: `output` means every token the
+//! model generated, in every harness.
 //!
 //! Codex reports cumulatively, not per-delta: each `token_count` record carries
 //! the running total for the session, so summing them multiplies the real
@@ -65,6 +68,7 @@ pub const PI_NAMESPACE: &str = "pi";
 /// always carry one spelling of the source, because both read this mapping.
 pub fn namespace_for_format(format: &str) -> Option<&'static str> {
     match format {
+        "agy" => Some(crate::transcripts::estimated::AGY_NAMESPACE),
         "claude-code" => Some(CLAUDE_CODE_NAMESPACE),
         "codex" => Some(CODEX_NAMESPACE),
         "opencode" => Some(OPENCODE_NAMESPACE),
@@ -382,6 +386,13 @@ fn claude_cache_write_fallback(
 /// and is neither an event nor a quarantine. Codex provides no stable per-event
 /// identifier, so no strong dedup identity is reported.
 ///
+/// `reasoning_output_tokens` is a breakdown of `output_tokens`, not a bucket
+/// beside it: across 400 of 400 real events measured on 2026-09-20,
+/// `input_tokens + output_tokens == total_tokens` with the reasoning count
+/// already inside that output (`aub-i589`). `output` is priced whole, so the
+/// breakdown is ignored rather than carried as an unknown component, which
+/// the cost model would refuse and which would double count if priced.
+///
 /// The model comes from the `turn_context` records, which is the only place a
 /// rollout states it: `session_meta` names `model_provider` and not the model,
 /// and a `token_count` payload carries `info`, `rate_limits` and `type` only.
@@ -398,11 +409,11 @@ const CODEX_KNOWN: [(&str, TokenKind); 4] = [
     ("cached_input_tokens", TokenKind::CacheRead),
     ("cache_write_input_tokens", TokenKind::CacheWrite),
 ];
-const CODEX_IGNORED: [&str; 1] = ["total_tokens"];
+const CODEX_IGNORED: [&str; 2] = ["total_tokens", "reasoning_output_tokens"];
 
 impl ParserAdapter for CodexParser {
     fn parser_version(&self) -> ParserVersion {
-        ParserVersion::new("codex-1")
+        ParserVersion::new("codex-3")
     }
 
     fn input_format_version(&self) -> InputFormatVersion {
@@ -421,6 +432,7 @@ impl ParserAdapter for CodexParser {
     fn parse(&self, input: &str, location: &SourceLocation) -> ParseOutput {
         let mut last: Option<(UsageCounts, Option<UtcTimestamp>, Option<String>)> = None;
         let mut session: Option<SessionId> = None;
+        let mut parent_session: Option<SessionId> = None;
         let mut working_directory: Option<String> = None;
         let mut model: Option<String> = None;
         let mut quarantined = Vec::new();
@@ -441,6 +453,9 @@ impl ParserAdapter for CodexParser {
                 }
                 Ok(CodexLine::Session(header)) => {
                     session = Some(header.id);
+                    if header.parent.is_some() {
+                        parent_session = header.parent;
+                    }
                     if header.model.is_some() {
                         model = header.model;
                     }
@@ -471,6 +486,7 @@ impl ParserAdapter for CodexParser {
                     },
                     self.parser_version(),
                 )
+                .with_parent_session(parent_session.clone())
             })
             .into_iter()
             .collect();
@@ -478,11 +494,13 @@ impl ParserAdapter for CodexParser {
     }
 }
 
-/// What a Codex `session_meta` header names: the session, the model when a
-/// rollout states one there, and the working directory the session ran in
-/// (`cwd` in the header payload).
+/// What a Codex `session_meta` header names: the session, the subagent parent
+/// thread when the rollout is a subagent (`source.subagent.thread_spawn.
+/// parent_thread_id`), the model when a rollout states one there, and the
+/// working directory the session ran in (`cwd` in the header payload).
 struct CodexSession {
     id: SessionId,
+    parent: Option<SessionId>,
     model: Option<String>,
     working_directory: Option<String>,
 }
@@ -495,6 +513,29 @@ enum CodexLine {
     Session(CodexSession),
     TurnContext(String),
     Nothing,
+}
+
+/// The subagent parent thread a Codex `session_meta` payload names, when it
+/// names one (`source.subagent.thread_spawn.parent_thread_id`).
+///
+/// A top-level session carries `"source":"exec"` (or another string) there and
+/// yields nothing, as does a missing `source`. A malformed `source` object (a
+/// `subagent` that is not an object, a `thread_spawn` that is not an object,
+/// or a `parent_thread_id` that is not a non-empty string) yields nothing
+/// without an error: the rollout is still a usable session, it simply records
+/// no parent link.
+fn codex_parent_thread_id(payload: &serde_json::Map<String, Value>) -> Option<SessionId> {
+    let source = payload.get("source")?;
+    let source_object = source.as_object()?;
+    let subagent = source_object.get("subagent")?;
+    let subagent_object = subagent.as_object()?;
+    let spawn = subagent_object.get("thread_spawn")?;
+    let spawn_object = spawn.as_object()?;
+    let parent = spawn_object.get("parent_thread_id")?.as_str()?;
+    if parent.is_empty() {
+        return None;
+    }
+    Some(session_id(CODEX_NAMESPACE, parent))
 }
 
 fn parse_codex_line(line: &str) -> Result<CodexLine, QuarantineClass> {
@@ -514,12 +555,14 @@ fn parse_codex_line(line: &str) -> Result<CodexLine, QuarantineClass> {
             .and_then(Value::as_str)
             .filter(|dir| !dir.is_empty())
             .map(str::to_string);
+        let parent = codex_parent_thread_id(payload);
         return Ok(payload
             .get("id")
             .and_then(Value::as_str)
             .map(|native| {
                 CodexLine::Session(CodexSession {
                     id: session_id(CODEX_NAMESPACE, native),
+                    parent,
                     model,
                     working_directory,
                 })
@@ -558,9 +601,15 @@ fn parse_codex_line(line: &str) -> Result<CodexLine, QuarantineClass> {
 /// record's stable identifier through: pi writes it at the top level as `id`,
 /// and `message.id` is honoured first where a record carries one. The record's
 /// top-level `timestamp` is the event time, and the session comes from the
-/// `{"type":"session","id":...}` header line. `reasoning` is a token class
-/// outside the four known kinds and survives in the unknown map; the `cost`
-/// object nested inside `usage` is money, not usage, and is ignored.
+/// `{"type":"session","id":...}` header line. The `cost` object nested inside
+/// `usage` is money, not usage, and is ignored.
+///
+/// `reasoning` is a breakdown of `output`, not a bucket beside it: across 400
+/// of 400 real events measured on 2026-09-20,
+/// `input + output + cacheRead + cacheWrite == totalTokens` with the reasoning
+/// count already inside that output (`aub-i589`). `output` is priced whole, so
+/// the breakdown is ignored; adding it to `output` would count those tokens
+/// twice.
 pub struct PiParser;
 
 const PI_KNOWN: [(&str, TokenKind); 4] = [
@@ -569,11 +618,11 @@ const PI_KNOWN: [(&str, TokenKind); 4] = [
     ("cacheRead", TokenKind::CacheRead),
     ("cacheWrite", TokenKind::CacheWrite),
 ];
-const PI_IGNORED: [&str; 1] = ["totalTokens"];
+const PI_IGNORED: [&str; 2] = ["totalTokens", "reasoning"];
 
 impl ParserAdapter for PiParser {
     fn parser_version(&self) -> ParserVersion {
-        ParserVersion::new("pi-1")
+        ParserVersion::new("pi-2")
     }
 
     fn input_format_version(&self) -> InputFormatVersion {
@@ -672,9 +721,30 @@ fn parse_pi_line(
 /// `data` carries `tokens: {input, output, reasoning, cache: {write, read}}`
 /// beside `role`, `modelID`, `providerID` and `time: {created, completed}`.
 /// The nested cache pair is flattened into the vocabulary the shared
-/// `extract_usage` helper reads, `total` is a derived sum and is ignored the
-/// way the other sources' totals are, and `reasoning` has no canonical kind
-/// so it survives in the unknown map, never folded into output. `message.id`
+/// `extract_usage` helper reads, and `total` is a derived sum and is ignored the
+/// way the other sources' totals are.
+///
+/// `reasoning` is added to `output`. Unlike pi and Codex, opencode's reasoning
+/// is a bucket beside `output`, not inside it: across 3341 of 3341 real
+/// events measured on 2026-09-20,
+/// `input + output + cache.read + cache.write + reasoning == total`
+/// (`aub-i589`). A reasoning token is priced as an output token of the same
+/// model, so folding it into `output` values it exactly, with no separate
+/// cost model term. The fold happens after each count is validated, so a
+/// negative or non-integer `reasoning`, or a non-integer `output`, still
+/// quarantines rather than being rescued by the sum. A negative `output` is
+/// opencode's own subtraction gone below zero, not a bad count, and is read
+/// back into the provider's count only when the row's total confirms it; see
+/// `opencode_generated_from_difference`. Since 1.14.45 opencode clamps that
+/// same difference at zero, so a row where the provider reported more
+/// reasoning than output stores `output: 0` and the total is the only
+/// surviving trace of the provider's count; such a row is read back as
+/// `total - input - cache.read - cache.write` only when the total is present
+/// and below the component sum, see `opencode_generated_from_difference`.
+/// A row with `output: 0` whose total equals the component sum keeps the
+/// ordinary fold, and a row with `output: 0` and no total keeps the ordinary
+/// fold as well, because there is then nothing to confirm the clamped
+/// reading against. `message.id`
 /// is the stable event identifier, the strong identity dedup collapses
 /// replays on. A user row carries no tokens and is skipped silently, the way
 /// a record without a usage object is; an assistant row without one
@@ -692,7 +762,7 @@ const OPENCODE_IGNORED: [&str; 1] = ["total"];
 
 impl ParserAdapter for OpencodeParser {
     fn parser_version(&self) -> ParserVersion {
-        ParserVersion::new("opencode-1")
+        ParserVersion::new("opencode-4")
     }
 
     fn input_format_version(&self) -> InputFormatVersion {
@@ -795,7 +865,18 @@ fn parse_opencode_row(
             flat.insert("cache_write".to_string(), write.clone());
         }
     }
-    let counts = extract_usage(&flat, &OPENCODE_KNOWN, &OPENCODE_IGNORED, &["input"])?;
+    let reasoning = flat.remove("reasoning");
+    let generated = opencode_generated_from_difference(&flat, reasoning.as_ref())?;
+    if let Some(generated) = generated {
+        flat.insert("output".to_string(), Value::from(generated));
+    }
+    let mut counts = extract_usage(&flat, &OPENCODE_KNOWN, &OPENCODE_IGNORED, &["input"])?;
+    if let (None, Some(reasoning)) = (generated, reasoning) {
+        counts.output = counts
+            .output
+            .checked_add(count_value(&reasoning)?)
+            .ok_or(QuarantineClass::WrongFieldType)?;
+    }
     let occurred_at = message
         .get("time")
         .and_then(Value::as_object)
@@ -826,6 +907,90 @@ fn parse_opencode_row(
         context,
         parser_version,
     )))
+}
+
+/// The generated count behind an opencode `output` that is not the provider's
+/// own count, or `None` when the ordinary fold applies.
+///
+/// opencode does not store the provider's output count: it stores
+/// `outputTokens - reasoningTokens`, clamped at zero since 1.14.45 and
+/// negative before that whenever a provider reported more reasoning than
+/// output (`aub-o6bc`, `aub-rjy9`). The provider's own count is recovered
+/// only when the row proves the reading. For a negative `output` that proof
+/// is a present reasoning count, a non-negative sum, and a `total` equal to
+/// `input + generated + cache.read + cache.write`, where `generated` is
+/// `output + reasoning`. For a zero `output` the proof is a present `total`
+/// below `input + reasoning + cache.read + cache.write`, and the generated
+/// count is `total - input - cache.read - cache.write`. A zero `output`
+/// whose total equals the component sum keeps the ordinary fold, as does a
+/// zero `output` with no total, because there is then nothing to confirm the
+/// clamped reading against. Any other negative or inconsistent `output`
+/// still quarantines as a wrong type.
+fn opencode_generated_from_difference(
+    flat: &serde_json::Map<String, Value>,
+    reasoning: Option<&Value>,
+) -> Result<Option<u64>, QuarantineClass> {
+    let component =
+        |key: &str| -> Result<u64, QuarantineClass> { flat.get(key).map_or(Ok(0), count_value) };
+    if let Some(difference) = flat
+        .get("output")
+        .and_then(Value::as_i64)
+        .filter(|output| *output < 0)
+    {
+        let reasoning = count_value(reasoning.ok_or(QuarantineClass::WrongFieldType)?)?;
+        let generated = reasoning
+            .checked_add_signed(difference)
+            .ok_or(QuarantineClass::WrongFieldType)?;
+        let components = [
+            component("input")?,
+            generated,
+            component("cache_read")?,
+            component("cache_write")?,
+        ];
+        let summed = components
+            .iter()
+            .try_fold(0_u64, |sum, count| sum.checked_add(*count))
+            .ok_or(QuarantineClass::WrongFieldType)?;
+        let total = flat.get("total").ok_or(QuarantineClass::WrongFieldType)?;
+        if count_value(total)? != summed {
+            return Err(QuarantineClass::WrongFieldType);
+        }
+        return Ok(Some(generated));
+    }
+    if flat.get("output").and_then(Value::as_u64) != Some(0) {
+        return Ok(None);
+    }
+    let Some(total_value) = flat.get("total") else {
+        return Ok(None);
+    };
+    let total = count_value(total_value)?;
+    let input = component("input")?;
+    let cache_read = component("cache_read")?;
+    let cache_write = component("cache_write")?;
+    let base = input
+        .checked_add(cache_read)
+        .and_then(|sum| sum.checked_add(cache_write))
+        .ok_or(QuarantineClass::WrongFieldType)?;
+    let generated = total
+        .checked_sub(base)
+        .ok_or(QuarantineClass::WrongFieldType)?;
+    let Some(reasoning_value) = reasoning else {
+        if generated == 0 {
+            return Ok(None);
+        }
+        return Err(QuarantineClass::WrongFieldType);
+    };
+    let reasoning_count = count_value(reasoning_value)?;
+    let component_sum = base
+        .checked_add(reasoning_count)
+        .ok_or(QuarantineClass::WrongFieldType)?;
+    if total == component_sum {
+        return Ok(None);
+    }
+    if total > component_sum {
+        return Err(QuarantineClass::WrongFieldType);
+    }
+    Ok(Some(generated))
 }
 
 /// A millisecond timestamp as opencode writes it, or `None` for a value that
@@ -1048,9 +1213,19 @@ mod tests {
     #[test]
     fn opencode_declares_its_parser_and_input_format_versions() {
         let parser = OpencodeParser;
-        assert_eq!(parser.parser_version().as_str(), "opencode-1");
+        assert_eq!(parser.parser_version().as_str(), "opencode-4");
         assert_eq!(parser.input_format_version().as_str(), "opencode-sqlite-v1");
         assert!(parser.is_database_source());
+    }
+
+    /// Codex declares `codex-3`, so `ingest --changed-only` re-derives every
+    /// existing rollout and fills `parent_native_session_id` for sessions
+    /// ingested before the subagent column existed (`aub-wvrw`).
+    #[test]
+    fn codex_declares_its_parser_and_input_format_versions() {
+        let parser = CodexParser;
+        assert_eq!(parser.parser_version().as_str(), "codex-3");
+        assert_eq!(parser.input_format_version().as_str(), "codex-jsonl-v1");
     }
 
     /// A database source has no text form: empty input parses to nothing, and
@@ -1422,19 +1597,201 @@ mod tests {
         assert_eq!(codex_model(&output).as_deref(), Some("gpt-5.6-terra"));
     }
 
-    /// pi's `reasoning` field is a token class outside the four known kinds and
-    /// survives in the unknown map rather than being dropped.
+    /// pi's `reasoning` is a breakdown inside `output`: it reaches neither the
+    /// unknown map nor the output count. The planted negative is the opencode
+    /// fold applied to pi, which would make `output` 55 and double count.
     #[test]
-    fn pi_reasoning_survives_in_the_unknown_map() {
+    fn pi_reasoning_is_inside_output_and_is_not_carried() {
         let parser = PiParser;
         let input = r#"{"message":{"id":"m1","usage":{"input":100,"output":50,"reasoning":5}}}"#;
         let output = parser.parse(input, &location());
         let event = &output.events()[0];
-        assert_eq!(
-            event.usage().unknown().get("reasoning").map(|c| c.value()),
-            Some(5),
-            "reasoning must survive as an unknown component"
+        assert!(
+            event.usage().unknown().is_empty(),
+            "reasoning must not reach the unknown map: {:?}",
+            event.usage().unknown()
         );
+        assert_eq!(
+            event.usage().known().output().value(),
+            50,
+            "output must equal the source's output exactly"
+        );
+    }
+
+    /// Codex's `reasoning_output_tokens` is a breakdown inside `output_tokens`,
+    /// over every native fixture that carries one: `output` stays the source's
+    /// own figure and no unknown component remains.
+    #[test]
+    fn codex_reasoning_is_inside_output_and_is_not_carried() {
+        let cases = [
+            ("codex-real-shape.jsonl", 404),
+            ("codex-cache.jsonl", 100),
+            ("codex-model-change.jsonl", 100),
+        ];
+        for (fixture, expected_output) in cases {
+            let output =
+                CodexParser.parse(&read_fixture(fixture), &SourceLocation::new(fixture, 1));
+            assert!(output.quarantined().is_empty(), "fixture {fixture}");
+            let last = output.events().last().expect("one cumulative event");
+            assert!(
+                last.usage().unknown().is_empty(),
+                "fixture {fixture}: {:?}",
+                last.usage().unknown()
+            );
+            assert_eq!(
+                last.usage().known().output().value(),
+                expected_output,
+                "fixture {fixture}"
+            );
+        }
+    }
+
+    fn opencode_row(tokens: &str) -> crate::store::opencode::OpencodeMessageRow {
+        crate::store::opencode::OpencodeMessageRow {
+            message_id: "msg_1".to_string(),
+            session_id: "ses_1".to_string(),
+            time_created_ms: 1_788_220_800_000,
+            data: format!(
+                r#"{{"role":"assistant","modelID":"m","providerID":"p","tokens":{tokens}}}"#
+            ),
+        }
+    }
+
+    fn parse_opencode(tokens: &str) -> Result<Option<NormalizedUsageEvent>, QuarantineClass> {
+        parse_opencode_row(
+            &opencode_row(tokens),
+            &BTreeMap::new(),
+            &location(),
+            OpencodeParser.parser_version(),
+        )
+    }
+
+    /// opencode's `reasoning` is a bucket beside `output`, priced as output,
+    /// so it lands in `TokenKind::Output` and leaves no unknown component.
+    #[test]
+    fn opencode_reasoning_is_folded_into_output() {
+        let event = parse_opencode(
+            r#"{"input":54601,"output":201,"reasoning":582,"cache":{"write":0,"read":4608},"total":59992}"#,
+        )
+        .expect("a valid row")
+        .expect("an assistant row is an event");
+        assert_eq!(event.usage().known().output().value(), 783);
+        assert_eq!(event.usage().known().input().value(), 54_601);
+        assert_eq!(event.usage().known().cache_read().value(), 4_608);
+        assert!(
+            event.usage().unknown().is_empty(),
+            "{:?}",
+            event.usage().unknown()
+        );
+        let without = parse_opencode(r#"{"input":10,"output":4}"#)
+            .expect("a valid row")
+            .expect("an assistant row is an event");
+        assert_eq!(without.usage().known().output().value(), 4);
+    }
+
+    /// The real shape opencode 1.4.11 to 1.14.41 wrote when a provider reported
+    /// more reasoning than output: `output` is `outputTokens - reasoning`
+    /// gone negative, and the row's total confirms it. The generated count is
+    /// the provider's own `output + reasoning`, never zero and never the
+    /// absolute value. The planted negative is the same row with a positive
+    /// output, which folds the ordinary way.
+    #[test]
+    fn opencode_negative_output_is_read_back_into_the_provider_count() {
+        let event = parse_opencode(
+            r#"{"total":59468,"input":19296,"output":-5,"reasoning":241,"cache":{"write":0,"read":39936}}"#,
+        )
+        .expect("a total-confirmed difference is a valid row")
+        .expect("an assistant row is an event");
+        assert_eq!(event.usage().known().output().value(), 236);
+        assert_eq!(event.usage().known().input().value(), 19_296);
+        assert_eq!(event.usage().known().cache_read().value(), 39_936);
+        assert!(event.usage().unknown().is_empty());
+        let positive = parse_opencode(
+            r#"{"total":59478,"input":19296,"output":5,"reasoning":241,"cache":{"write":0,"read":39936}}"#,
+        )
+        .expect("a valid row")
+        .expect("an assistant row is an event");
+        assert_eq!(positive.usage().known().output().value(), 246);
+    }
+
+    /// A negative `output` is read back only when the row proves the reading:
+    /// with no reasoning to subtract from, with a sum below zero, or with a
+    /// total that disagrees or is absent, it quarantines as a wrong type. A
+    /// negative `reasoning` quarantines instead of being dropped from a priced
+    /// figure.
+    #[test]
+    fn opencode_unconfirmed_negative_counts_quarantine() {
+        for tokens in [
+            r#"{"total":59473,"input":19296,"output":-5,"cache":{"write":0,"read":39936}}"#,
+            r#"{"total":59228,"input":19296,"output":-245,"reasoning":241,"cache":{"write":0,"read":39936}}"#,
+            r#"{"total":59478,"input":19296,"output":-5,"reasoning":241,"cache":{"write":0,"read":39936}}"#,
+            r#"{"input":19296,"output":-5,"reasoning":241,"cache":{"write":0,"read":39936}}"#,
+            r#"{"input":10,"output":5,"reasoning":-2}"#,
+        ] {
+            assert_eq!(
+                parse_opencode(tokens).err(),
+                Some(QuarantineClass::WrongFieldType),
+                "{tokens}"
+            );
+        }
+    }
+
+    /// A clamped row stores `output: 0` where the provider reported more
+    /// reasoning than output, and the total is the only surviving trace of
+    /// the provider's count. The generated count is the difference the total
+    /// still proves, not the full reasoning count. The planted negative is
+    /// the same row with the total at the component sum, which keeps the
+    /// ordinary fold.
+    #[test]
+    fn opencode_clamped_zero_output_is_read_back_from_the_total() {
+        let event = parse_opencode(
+            r#"{"total":39852,"input":39469,"output":0,"reasoning":387,"cache":{"write":0,"read":0}}"#,
+        )
+        .expect("a clamped row is a valid row")
+        .expect("an assistant row is an event");
+        assert_eq!(
+            event.usage().known().output().value(),
+            383,
+            "the total proves 383 generated tokens, not the 387 reasoning tokens"
+        );
+        assert_eq!(event.usage().known().input().value(), 39_469);
+        assert!(event.usage().unknown().is_empty());
+        let unclamped = parse_opencode(
+            r#"{"total":39856,"input":39469,"output":0,"reasoning":387,"cache":{"write":0,"read":0}}"#,
+        )
+        .expect("a valid row")
+        .expect("an assistant row is an event");
+        assert_eq!(
+            unclamped.usage().known().output().value(),
+            387,
+            "a total at the component sum keeps the ordinary fold"
+        );
+    }
+
+    /// A clamped total that would imply a negative generated count is not a
+    /// count the source could have written, so it quarantines as a wrong
+    /// type rather than recording a wrapped figure.
+    #[test]
+    fn opencode_clamped_total_below_input_plus_cache_quarantines() {
+        assert_eq!(
+            parse_opencode(
+                r#"{"total":39000,"input":39469,"output":0,"reasoning":387,"cache":{"write":0,"read":0}}"#,
+            )
+            .err(),
+            Some(QuarantineClass::WrongFieldType),
+        );
+    }
+
+    /// A row with `output: 0` and no total keeps the ordinary fold, because
+    /// there is nothing to confirm the clamped reading against.
+    #[test]
+    fn opencode_zero_output_without_a_total_keeps_the_ordinary_fold() {
+        let event = parse_opencode(
+            r#"{"input":39469,"output":0,"reasoning":387,"cache":{"write":0,"read":0}}"#,
+        )
+        .expect("a valid row")
+        .expect("an assistant row is an event");
+        assert_eq!(event.usage().known().output().value(), 387);
     }
 
     /// The real Claude Code shape: strings, objects and an array inside `usage`
@@ -1522,10 +1879,8 @@ mod tests {
         let first = &output.events()[0];
         assert_eq!(first.strong_identity(), Some("rec-real-0001"));
         assert_eq!(first.usage().known().input().value(), 19_221);
-        assert_eq!(
-            first.usage().unknown().get("reasoning").map(|c| c.value()),
-            Some(202)
-        );
+        assert_eq!(first.usage().known().output().value(), 302);
+        assert!(first.usage().unknown().is_empty());
         assert_eq!(
             first.occurred_at(),
             UtcTimestamp::parse_rfc3339("2026-08-25T23:33:39.627Z")
@@ -1715,5 +2070,83 @@ mod tests {
             ],
             "each event carries what its own line stated"
         );
+    }
+
+    /// A Codex `session_meta` with a `thread_spawn` source yields the parent
+    /// thread id (`aub-wvrw`): the subagent's usage inherits the parent's
+    /// account-marker timeline.
+    #[test]
+    fn codex_session_meta_with_thread_spawn_yields_the_parent_thread_id() {
+        let parser = CodexParser;
+        let output = parser.parse(
+            concat!(
+                r#"{"type":"session_meta","payload":{"id":"child-1","source":{"subagent":{"thread_spawn":{"parent_thread_id":"parent-1","depth":1,"agent_role":"analyzer"}}}}}"#,
+                "\n",
+                r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10,"output_tokens":5}}}}"#,
+            ),
+            &location(),
+        );
+        assert_eq!(output.events().len(), 1);
+        let parent = output.events()[0]
+            .parent_session()
+            .expect("subagent rollout must carry its parent");
+        assert_eq!(parent.native().as_str(), "parent-1");
+        assert_eq!(parent.source().as_str(), CODEX_NAMESPACE);
+    }
+
+    /// A top-level Codex session carries a string `source` (`"exec"`) and
+    /// records no parent (`aub-wvrw`).
+    #[test]
+    fn codex_session_meta_with_a_string_source_records_no_parent() {
+        let parser = CodexParser;
+        let output = parser.parse(
+            concat!(
+                r#"{"type":"session_meta","payload":{"id":"s1","source":"exec"}}"#,
+                "\n",
+                r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10,"output_tokens":5}}}}"#,
+            ),
+            &location(),
+        );
+        assert_eq!(output.events().len(), 1);
+        assert_eq!(output.events()[0].parent_session(), None);
+    }
+
+    /// A malformed `source` object records no parent without an error
+    /// (`aub-wvrw`): the rollout is still a usable session, it simply carries
+    /// no parent link. Each case is a different malformation of the same
+    /// `source.subagent.thread_spawn.parent_thread_id` path.
+    #[test]
+    fn codex_session_meta_with_a_malformed_source_records_no_parent_without_an_error() {
+        let parser = CodexParser;
+        let cases = [
+            // No source at all.
+            r#"{"type":"session_meta","payload":{"id":"s1"}}"#,
+            // subagent is not an object.
+            r#"{"type":"session_meta","payload":{"id":"s1","source":{"subagent":"x"}}}"#,
+            // thread_spawn is not an object.
+            r#"{"type":"session_meta","payload":{"id":"s1","source":{"subagent":{"thread_spawn":"x"}}}}"#,
+            // parent_thread_id is not a string.
+            r#"{"type":"session_meta","payload":{"id":"s1","source":{"subagent":{"thread_spawn":{"parent_thread_id":42}}}}}"#,
+            // parent_thread_id is empty.
+            r#"{"type":"session_meta","payload":{"id":"s1","source":{"subagent":{"thread_spawn":{"parent_thread_id":""}}}}}"#,
+            // parent_thread_id missing.
+            r#"{"type":"session_meta","payload":{"id":"s1","source":{"subagent":{"thread_spawn":{"depth":1}}}}}"#,
+        ];
+        for line in cases {
+            let input = format!(
+                "{line}\n{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"input_tokens\":10,\"output_tokens\":5}}}}}}}}"
+            );
+            let output = parser.parse(&input, &location());
+            assert_eq!(output.events().len(), 1, "line: {line}");
+            assert_eq!(
+                output.events()[0].parent_session(),
+                None,
+                "malformed source must yield no parent: {line}"
+            );
+            assert!(
+                output.quarantined().is_empty(),
+                "malformed source must not quarantine: {line}"
+            );
+        }
     }
 }

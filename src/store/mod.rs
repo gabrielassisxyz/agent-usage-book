@@ -24,6 +24,7 @@ pub mod calibrate_cli_test_ledger;
 pub mod calibration;
 pub mod calibration_controlled;
 pub mod calibration_multivariate;
+pub mod calibration_multivariate_result;
 pub mod connection;
 pub mod cost_model;
 pub mod export;
@@ -63,6 +64,7 @@ pub mod task_identity;
 #[cfg(test)]
 pub mod test_schema;
 pub mod transcript_file;
+pub mod transcript_session;
 pub mod usage_component;
 pub mod usage_event;
 pub mod usage_occurrence;

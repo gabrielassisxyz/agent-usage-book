@@ -79,11 +79,18 @@ pub enum CreditReporting<'model> {
 pub trait WindowEquivalentResolver {
     fn window_semantic_key(&self) -> &str;
 
+    /// `priced_model` is the one vendor and model every member of the group was
+    /// priced under, or `None` when the group spans several. A rate-card
+    /// estimate is keyed by vendor and model like every other card, so a group
+    /// that spans models has no single card to read and the resolver refuses
+    /// rather than picking one (`aub-8vpc`). The calibration path ignores it.
     fn resolve(
         &self,
         account: Option<&str>,
         provider: Option<&str>,
+        priced_model: Option<&PricedModelRef>,
         credits: Option<&Derivation<Credits>>,
+        usage: &UsageVector,
     ) -> Result<WindowEquivalentDerivation, Error>;
 }
 
@@ -584,13 +591,33 @@ pub fn assemble_canonical_with_window_equivalent(
         || filters
             .iter()
             .any(|filter| filter.dimension == SpendGrouping::Account);
-    let account_of = if account_attribution_needed {
+    let mut account_of = if account_attribution_needed {
         let (map, explain) = account_attribution(conn, &events)?;
         account_explain = explain;
         map
     } else {
         BTreeMap::new()
     };
+    // The key slot stops being part of the model identity and becomes the
+    // account instead (`aub-2mrh`): an id whose matched rule declares a vendor
+    // and whose id ends in `-k1`, `-k2` or `-k3` reports `<vendor>-<slot>`,
+    // replacing the marker attribution for that event. An id matching no rule
+    // keeps its raw id and stays `unknown-account` (or whatever the markers
+    // said in a test with markers); `kimi-k3` is not a slot because its
+    // stripped `kimi` matches no `kimi-k3*` rule, so its account is unchanged.
+    // The opencode provider prefix does the same for the plan that billed the
+    // event (`aub-oo34`): `opencode-go/*` is `opencode-go` and `opencode/*` is
+    // `opencode-free`, over any marker, so sessions from before the marker
+    // plugin and sessions that switch provider mid-conversation both split.
+    // This runs at report time over ids already in the ledger, so reverting
+    // restores the previous output with no rebuild.
+    for event in &events {
+        if let Some(id) = event.model.as_deref()
+            && let Some(model_account) = models.event_account(id)
+        {
+            account_of.insert(event.canonical_id.clone(), model_account);
+        }
+    }
     // The window counts the ledger read, and the groups sum the filtered
     // remainder: the difference is exactly what `filters` reports, so a filter
     // never shrinks the report without naming what it removed.
@@ -633,6 +660,7 @@ pub fn assemble_canonical_with_window_equivalent(
         &task_labels,
         window_resolver,
         &mut window_provenance,
+        models,
     )?;
     let mut metadata = ReportMetadata::new(
         generated_at,
@@ -745,6 +773,7 @@ fn canonical_groups(
     task_labels: &BTreeMap<String, String>,
     window_resolver: Option<&dyn WindowEquivalentResolver>,
     window_provenance: &mut Vec<SpendGroupWindowEquivalentProvenance>,
+    models: &ModelTable,
 ) -> Result<Vec<SpendGroup>, Error> {
     let Some(dimension) = grouping.get(depth).copied() else {
         return Ok(Vec::new());
@@ -838,8 +867,20 @@ fn canonical_groups(
             }
             let account = uniform_account(&members, account_of);
             let provider = uniform_provider(&members);
+            let group_priced_as = members_priced_as(&members);
+            let uniform_priced_model = (group_priced_as.len() == 1)
+                .then(|| group_priced_as.iter().next())
+                .flatten();
             let window_equivalent = window_resolver
-                .map(|resolver| resolver.resolve(account, provider.as_deref(), credits.as_ref()))
+                .map(|resolver| {
+                    resolver.resolve(
+                        account,
+                        provider.as_deref(),
+                        uniform_priced_model,
+                        credits.as_ref(),
+                        &usage,
+                    )
+                })
                 .transpose()?;
             if let Some(result) = &window_equivalent {
                 let mut window_witnesses = Vec::new();
@@ -875,6 +916,23 @@ fn canonical_groups(
                 ));
             }
             let priced_as = members_priced_as(&members);
+            // The printable model label when the group's first member matched
+            // a rule carrying a `name` (`aub-2mrh`). Only the text renderer
+            // reads it: the key above keeps the priced (or raw) id the JSON
+            // emits and the CLI filters match. Members of one model group
+            // share their priced key, so the first member's display decides
+            // the row; two rules mapping to one priced id with different
+            // names would need a more specific rule earlier in the array,
+            // which the table's ordering already supports.
+            let display = if dimension == SpendGrouping::Model {
+                members
+                    .iter()
+                    .filter_map(|event| event.model.as_deref())
+                    .find_map(|id| models.display_name(id))
+                    .map(str::to_string)
+            } else {
+                None
+            };
             let children = canonical_groups(
                 &members.into_iter().cloned().collect::<Vec<_>>(),
                 grouping,
@@ -890,13 +948,17 @@ fn canonical_groups(
                 task_labels,
                 window_resolver,
                 window_provenance,
+                models,
             )?;
             path.pop();
-            let group = SpendGroup::new(key, usage, Provenance::new(sources), derivation_id)
+            let mut group = SpendGroup::new(key, usage, Provenance::new(sources), derivation_id)
                 .with_valuation(valuation)
                 .with_children(children)
                 .with_priced_as(priced_as)
                 .with_priced_cards(priced_cards);
+            if let Some(display) = display {
+                group = group.with_display(display);
+            }
             let group = match credits {
                 Some(credits) => group.with_credits(credits),
                 None => group,
@@ -963,6 +1025,15 @@ fn qualify_tree_unattributed(mut group: SpendGroup) -> SpendGroup {
 /// segmentation, returning the per-event account label and, per distinct
 /// account, the marker evidence that placed it. The report never inspects a
 /// marker itself: [`account_segment::assign`] owns the decision (aub-mgv.4).
+///
+/// A Codex subagent session with no markers of its own inherits the marker
+/// timeline of the first ancestor that carries markers (`aub-wvrw`): the walk
+/// follows `session.parent_native_session_id` in the same source namespace,
+/// recursively, and segments the child's own event timestamps against the
+/// ancestor's intervals with the ancestor's evidence class. A subagent whose
+/// chain reaches no marked session, names a parent never ingested, or cycles
+/// stays in `unknown-account`. A session carrying a marker of its own never
+/// consults its parent.
 fn account_attribution(
     conn: &rusqlite::Connection,
     events: &[CanonicalSpendEvent],
@@ -986,7 +1057,11 @@ fn account_attribution(
     let mut account_of: BTreeMap<String, String> = BTreeMap::new();
     let mut per_account: BTreeMap<
         String,
-        (AccountEvidenceClass, BTreeSet<AccountMarkerReference>),
+        (
+            AccountEvidenceClass,
+            BTreeSet<AccountMarkerReference>,
+            BTreeSet<String>,
+        ),
     > = BTreeMap::new();
 
     for &index in &sessionless {
@@ -996,7 +1071,13 @@ fn account_attribution(
         );
         per_account
             .entry(UNKNOWN_ACCOUNT_LABEL.to_string())
-            .or_insert_with(|| (AccountEvidenceClass::Unattributed, BTreeSet::new()));
+            .or_insert_with(|| {
+                (
+                    AccountEvidenceClass::Unattributed,
+                    BTreeSet::new(),
+                    BTreeSet::new(),
+                )
+            });
     }
 
     for ((source, native), indices) in &by_session {
@@ -1004,7 +1085,8 @@ fn account_attribution(
             SourceNamespace::new(source.clone()),
             NativeSessionId::new(native.clone()),
         );
-        let markers = crate::store::session_account_marker::markers_for_session(conn, &session_id)?;
+        let (markers, ancestor) =
+            crate::store::session_account_marker::governing_marker_timeline(conn, &session_id)?;
         let usage: Vec<AccountUsageEvent> = indices
             .iter()
             .map(|&i| AccountUsageEvent {
@@ -1024,7 +1106,7 @@ fn account_attribution(
             account_of.insert(events[event_index].canonical_id.clone(), label.clone());
             let entry = per_account
                 .entry(label)
-                .or_insert_with(|| (*class, BTreeSet::new()));
+                .or_insert_with(|| (*class, BTreeSet::new(), BTreeSet::new()));
             if class.takes_precedence_over(entry.0) {
                 entry.0 = *class;
             }
@@ -1039,17 +1121,23 @@ fn account_attribution(
                         });
                     }
                 }
+                if let Some(ancestor_label) = ancestor.as_deref() {
+                    entry.2.insert(ancestor_label.to_string());
+                }
             }
         }
     }
 
     let account_explain = per_account
         .into_iter()
-        .map(|(label, (evidence_class, markers))| AccountGroupExplain {
-            key: LogicalName::new(format!("account={label}")),
-            evidence_class,
-            markers: markers.into_iter().collect(),
-        })
+        .map(
+            |(label, (evidence_class, markers, inherited_from))| AccountGroupExplain {
+                key: LogicalName::new(format!("account={label}")),
+                evidence_class,
+                markers: markers.into_iter().collect(),
+                inherited_from: inherited_from.into_iter().collect(),
+            },
+        )
         .collect();
     Ok((account_of, account_explain))
 }
@@ -1217,13 +1305,19 @@ fn group_value(
             .filter(|namespace| !namespace.is_empty())
             .unwrap_or(UNKNOWN_HARNESS_LABEL)
             .to_string(),
-        // The model id as the transcript stored it, `<synthetic>` included: it
-        // is a value the ledger really holds. No id at all is the unknown
-        // bucket, which keeps the unnamed spend visible instead of merged.
+        // The priced model when the id resolved through `[[models]]` or a
+        // built-in default, otherwise the raw transcript id (`aub-2mrh`): the
+        // alias encodes the reasoning effort and the key slot, neither of
+        // which is priced, so the three `glm-5.3-flash` efforts collapse onto
+        // the one id the rate book carries. An unmapped id keeps its raw id
+        // and is counted in the unmapped-models footer; no id at all is the
+        // unknown bucket, which keeps the unnamed spend visible instead of
+        // merged.
         SpendGrouping::Model => event
-            .model
+            .priced_as
             .as_deref()
-            .filter(|id| !id.is_empty())
+            .filter(|canonical| !canonical.is_empty())
+            .or_else(|| event.model.as_deref().filter(|id| !id.is_empty()))
             .unwrap_or(UNKNOWN_MODEL_LABEL)
             .to_string(),
     }
@@ -1328,17 +1422,17 @@ fn task_label_map(
     conn: &rusqlite::Connection,
     events: &[CanonicalSpendEvent],
 ) -> Result<BTreeMap<String, String>, Error> {
-    let boundaries = crate::store::task_event::read_boundaries(conn)?;
+    let scan = crate::store::task_event::read_boundaries(conn)?;
     let attributable: Vec<AttributableEvent> = events
         .iter()
         .map(|event| AttributableEvent {
             canonical_id: event.canonical_id.clone(),
             occurred_at: event.occurred_at,
-            session_is_mapped: event.session != crate::store::spend::UNKNOWN_SESSION,
+            session: crate::report::task::event_session(event),
             usage: known_vector(&event.components),
         })
         .collect();
-    let attributed = attribute_events(boundaries, true, &attributable);
+    let attributed = attribute_events(scan.boundaries, true, &attributable);
     Ok(attributed
         .into_iter()
         .map(|attribution| {
@@ -1369,7 +1463,7 @@ fn task_target_label(target: &SegmentTarget) -> String {
 /// second copy that could silently drift from it.
 pub(crate) fn canonical_usage(events: &[&CanonicalSpendEvent], partial: bool) -> UsageVector {
     let mut components = BTreeMap::<String, u64>::new();
-    let mut quality = EvidenceQuality::Measured;
+    let mut quality: Option<EvidenceQuality<TokenCount>> = None;
     for event in events {
         for (kind, count) in &event.components {
             *components.entry(kind.clone()).or_insert(0) += count;
@@ -1379,7 +1473,10 @@ pub(crate) fn canonical_usage(events: &[&CanonicalSpendEvent], partial: bool) ->
         } else {
             EvidenceQuality::estimated([EstimatorId::new(event.evidence_kind.clone())], None)
         };
-        quality = quality.combine(&event_quality);
+        quality = Some(match quality {
+            Some(quality) => quality.combine(&event_quality),
+            None => event_quality,
+        });
     }
     let known = KnownTokenVector::new(
         InputTokens::new(components.remove("input").unwrap_or(0)),
@@ -1404,7 +1501,7 @@ pub(crate) fn canonical_usage(events: &[&CanonicalSpendEvent], partial: bool) ->
             .map(|(kind, count)| (kind, TokenCount::new(count)))
             .collect(),
         coverage,
-        quality,
+        quality.unwrap_or(EvidenceQuality::Measured),
     )
 }
 
@@ -1564,6 +1661,7 @@ mod tests {
                 project_key: ProjectKey::new("project-a"),
                 repository_key: RepositoryKey::new("repository-a"),
                 working_directory: None,
+                parent_native_session_id: None,
                 run_id: None,
             },
         )
@@ -1609,6 +1707,7 @@ mod tests {
                 project_key: ProjectKey::new("project-a"),
                 repository_key: RepositoryKey::new("repository-a"),
                 working_directory: None,
+                parent_native_session_id: None,
                 run_id: None,
             },
         )
@@ -1854,6 +1953,390 @@ mod tests {
             }
         }
         crate::presentation::validate_spend_report_json(&json).unwrap();
+    }
+
+    fn seed_session_with_parent(conn: &rusqlite::Connection, name: &str, parent: Option<&str>) {
+        insert_session(
+            conn,
+            &NewSession {
+                source: SourceNamespace::new("fixture"),
+                native_session_id: crate::domain::ids::NativeSessionId::new(name),
+                start: UtcTimestamp::from_unix_nanos(0),
+                end: None,
+                project_key: ProjectKey::new("project-a"),
+                repository_key: RepositoryKey::new("repository-a"),
+                working_directory: None,
+                parent_native_session_id: parent.map(crate::domain::ids::NativeSessionId::new),
+                run_id: None,
+            },
+        )
+        .unwrap();
+    }
+
+    /// A subagent with no markers of its own inherits its parent's marker
+    /// timeline with the parent's evidence class (`aub-wvrw`), and the
+    /// explain names the ancestor session.
+    #[test]
+    fn codex_subagent_without_own_markers_inherits_the_parent_timeline() {
+        use crate::store::session_account_marker::EvidenceDesignation;
+
+        let (_root, conn) = canonical_conn("subagent-inherits");
+        seed_session(&conn, "parent-1");
+        seed_session_with_parent(&conn, "child-1", Some("parent-1"));
+        let day = UtcDate::parse("2026-08-25").unwrap().start().unix_nanos();
+        seed_marker(
+            &conn,
+            "parent-1",
+            "work",
+            day + 1,
+            EvidenceDesignation::ExplicitLauncherOrHook,
+        );
+        seed_canonical(
+            &conn,
+            "e1",
+            day + 20,
+            "child-1",
+            "reported",
+            &[("input", 5)],
+        );
+        crate::store::ingestion_generation::advance(&conn).unwrap();
+
+        let report = assemble_canonical(
+            &conn,
+            window("2026-08-25", 1),
+            now(),
+            vec![SpendGrouping::Account],
+            false,
+            None,
+            None,
+            CreditReporting::NotRequested,
+            &crate::config::ModelTable::default(),
+        )
+        .unwrap();
+
+        let by_key: BTreeMap<&str, &SpendGroup> =
+            report.groups.iter().map(|g| (g.key.as_str(), g)).collect();
+        assert_eq!(by_key["account=work"].usage.known().input().value(), 5);
+        assert!(
+            !by_key.contains_key("account=unknown-account"),
+            "an inherited subagent never lands in unknown-account"
+        );
+        let explain: BTreeMap<&str, &AccountGroupExplain> = report
+            .account_explain
+            .iter()
+            .map(|group| (group.key.as_str(), group))
+            .collect();
+        assert_eq!(
+            explain["account=work"].evidence_class,
+            AccountEvidenceClass::ExplicitLauncherOrHook
+        );
+        assert_eq!(
+            explain["account=work"].inherited_from,
+            vec!["fixture:parent-1".to_string()],
+            "an inherited row names the ancestor session"
+        );
+        let human = crate::presentation::render_spend_report_with_explain(
+            &report,
+            crate::presentation::ExplainMode::Summary,
+        );
+        assert!(
+            human.contains("fixture:parent-1"),
+            "human explain names the ancestor: {human}"
+        );
+        let json = crate::presentation::spend_json_with_explain(
+            &report,
+            crate::logging::RunId::new(now()),
+            crate::presentation::ExplainMode::Summary,
+        );
+        assert!(
+            json.contains("fixture:parent-1"),
+            "json explain names the ancestor"
+        );
+    }
+
+    /// An inherited attribution keeps the ancestor marker's evidence class,
+    /// not only the launcher-or-hook one (`aub-wvrw`): a child under a
+    /// provider-identity marker carries that class.
+    #[test]
+    fn codex_subagent_inherits_the_ancestor_evidence_class() {
+        use crate::store::session_account_marker::EvidenceDesignation;
+
+        let (_root, conn) = canonical_conn("subagent-inherits-class");
+        seed_session(&conn, "parent-1");
+        seed_session_with_parent(&conn, "child-1", Some("parent-1"));
+        let day = UtcDate::parse("2026-08-25").unwrap().start().unix_nanos();
+        seed_marker(
+            &conn,
+            "parent-1",
+            "work",
+            day + 1,
+            EvidenceDesignation::ExplicitProviderIdentity,
+        );
+        seed_canonical(
+            &conn,
+            "e1",
+            day + 20,
+            "child-1",
+            "reported",
+            &[("input", 5)],
+        );
+        crate::store::ingestion_generation::advance(&conn).unwrap();
+
+        let report = assemble_canonical(
+            &conn,
+            window("2026-08-25", 1),
+            now(),
+            vec![SpendGrouping::Account],
+            false,
+            None,
+            None,
+            CreditReporting::NotRequested,
+            &crate::config::ModelTable::default(),
+        )
+        .unwrap();
+
+        let by_key: BTreeMap<&str, &SpendGroup> =
+            report.groups.iter().map(|g| (g.key.as_str(), g)).collect();
+        assert_eq!(by_key["account=work"].usage.known().input().value(), 5);
+        let explain: BTreeMap<&str, &AccountGroupExplain> = report
+            .account_explain
+            .iter()
+            .map(|group| (group.key.as_str(), group))
+            .collect();
+        assert_eq!(
+            explain["account=work"].evidence_class,
+            AccountEvidenceClass::ExplicitProviderIdentity,
+            "the child carries the ancestor marker's class"
+        );
+        assert_eq!(
+            explain["account=work"].inherited_from,
+            vec!["fixture:parent-1".to_string()]
+        );
+    }
+
+    /// A depth-2 subagent inherits through the chain to the first marked
+    /// ancestor (`aub-wvrw`): the middle session carries no markers itself.
+    #[test]
+    fn codex_depth_two_subagent_inherits_through_the_chain() {
+        use crate::store::session_account_marker::EvidenceDesignation;
+
+        let (_root, conn) = canonical_conn("subagent-depth-two");
+        seed_session(&conn, "grandparent");
+        seed_session_with_parent(&conn, "middle", Some("grandparent"));
+        seed_session_with_parent(&conn, "leaf", Some("middle"));
+        let day = UtcDate::parse("2026-08-25").unwrap().start().unix_nanos();
+        seed_marker(
+            &conn,
+            "grandparent",
+            "work",
+            day + 1,
+            EvidenceDesignation::ExplicitLauncherOrHook,
+        );
+        seed_canonical(&conn, "e1", day + 20, "leaf", "reported", &[("input", 7)]);
+        crate::store::ingestion_generation::advance(&conn).unwrap();
+
+        let report = assemble_canonical(
+            &conn,
+            window("2026-08-25", 1),
+            now(),
+            vec![SpendGrouping::Account],
+            false,
+            None,
+            None,
+            CreditReporting::NotRequested,
+            &crate::config::ModelTable::default(),
+        )
+        .unwrap();
+
+        let by_key: BTreeMap<&str, &SpendGroup> =
+            report.groups.iter().map(|g| (g.key.as_str(), g)).collect();
+        assert_eq!(by_key["account=work"].usage.known().input().value(), 7);
+        let explain: BTreeMap<&str, &AccountGroupExplain> = report
+            .account_explain
+            .iter()
+            .map(|group| (group.key.as_str(), group))
+            .collect();
+        assert_eq!(
+            explain["account=work"].inherited_from,
+            vec!["fixture:grandparent".to_string()]
+        );
+    }
+
+    /// A subagent carrying a marker of its own is attributed by its own
+    /// marker, never by the parent's (`aub-wvrw`).
+    #[test]
+    fn codex_subagent_with_its_own_marker_never_consults_the_parent() {
+        use crate::store::session_account_marker::EvidenceDesignation;
+
+        let (_root, conn) = canonical_conn("subagent-own-marker");
+        seed_session(&conn, "parent-1");
+        seed_session_with_parent(&conn, "child-1", Some("parent-1"));
+        let day = UtcDate::parse("2026-08-25").unwrap().start().unix_nanos();
+        seed_marker(
+            &conn,
+            "parent-1",
+            "parent-account",
+            day + 1,
+            EvidenceDesignation::ExplicitLauncherOrHook,
+        );
+        seed_marker(
+            &conn,
+            "child-1",
+            "child-account",
+            day + 1,
+            EvidenceDesignation::ExplicitLauncherOrHook,
+        );
+        seed_canonical(
+            &conn,
+            "e1",
+            day + 20,
+            "child-1",
+            "reported",
+            &[("input", 5)],
+        );
+        crate::store::ingestion_generation::advance(&conn).unwrap();
+
+        let report = assemble_canonical(
+            &conn,
+            window("2026-08-25", 1),
+            now(),
+            vec![SpendGrouping::Account],
+            false,
+            None,
+            None,
+            CreditReporting::NotRequested,
+            &crate::config::ModelTable::default(),
+        )
+        .unwrap();
+
+        let by_key: BTreeMap<&str, &SpendGroup> =
+            report.groups.iter().map(|g| (g.key.as_str(), g)).collect();
+        assert_eq!(
+            by_key["account=child-account"]
+                .usage
+                .known()
+                .input()
+                .value(),
+            5
+        );
+        assert!(!by_key.contains_key("account=parent-account"));
+        let explain: BTreeMap<&str, &AccountGroupExplain> = report
+            .account_explain
+            .iter()
+            .map(|group| (group.key.as_str(), group))
+            .collect();
+        assert!(
+            explain["account=child-account"].inherited_from.is_empty(),
+            "a direct attribution names no ancestor"
+        );
+    }
+
+    /// A subagent whose chain reaches no marked session, names an unknown
+    /// parent, or cycles stays in `unknown-account` (`aub-wvrw`).
+    #[test]
+    fn codex_subagent_without_a_marked_ancestor_stays_unknown() {
+        // No marked ancestor anywhere in the chain.
+        let (_root, conn) = canonical_conn("subagent-unmarked-chain");
+        seed_session(&conn, "lonely-parent");
+        seed_session_with_parent(&conn, "lonely-child", Some("lonely-parent"));
+        let day = UtcDate::parse("2026-08-25").unwrap().start().unix_nanos();
+        seed_canonical(
+            &conn,
+            "e1",
+            day + 20,
+            "lonely-child",
+            "reported",
+            &[("input", 5)],
+        );
+        crate::store::ingestion_generation::advance(&conn).unwrap();
+        let report = assemble_canonical(
+            &conn,
+            window("2026-08-25", 1),
+            now(),
+            vec![SpendGrouping::Account],
+            false,
+            None,
+            None,
+            CreditReporting::NotRequested,
+            &crate::config::ModelTable::default(),
+        )
+        .unwrap();
+        let by_key: BTreeMap<&str, &SpendGroup> =
+            report.groups.iter().map(|g| (g.key.as_str(), g)).collect();
+        assert_eq!(
+            by_key["account=unknown-account"]
+                .usage
+                .known()
+                .input()
+                .value(),
+            5
+        );
+
+        // Unknown parent: the rollout names a session never ingested.
+        let (_root, conn) = canonical_conn("subagent-unknown-parent");
+        seed_session_with_parent(&conn, "orphan", Some("never-ingested"));
+        seed_canonical(&conn, "e2", day + 20, "orphan", "reported", &[("input", 3)]);
+        crate::store::ingestion_generation::advance(&conn).unwrap();
+        let report = assemble_canonical(
+            &conn,
+            window("2026-08-25", 1),
+            now(),
+            vec![SpendGrouping::Account],
+            false,
+            None,
+            None,
+            CreditReporting::NotRequested,
+            &crate::config::ModelTable::default(),
+        )
+        .unwrap();
+        let by_key: BTreeMap<&str, &SpendGroup> =
+            report.groups.iter().map(|g| (g.key.as_str(), g)).collect();
+        assert_eq!(
+            by_key["account=unknown-account"]
+                .usage
+                .known()
+                .input()
+                .value(),
+            3
+        );
+
+        // Two unmarked sessions pointing at each other terminate unknown
+        // rather than looping.
+        let (_root, conn) = canonical_conn("subagent-true-cycle");
+        seed_session_with_parent(&conn, "loop-a", Some("loop-b"));
+        seed_session_with_parent(&conn, "loop-b", Some("loop-a"));
+        seed_canonical(
+            &conn,
+            "e3",
+            day + 20,
+            "loop-a",
+            "reported",
+            &[("input", 11)],
+        );
+        crate::store::ingestion_generation::advance(&conn).unwrap();
+        let report = assemble_canonical(
+            &conn,
+            window("2026-08-25", 1),
+            now(),
+            vec![SpendGrouping::Account],
+            false,
+            None,
+            None,
+            CreditReporting::NotRequested,
+            &crate::config::ModelTable::default(),
+        )
+        .unwrap();
+        let by_key: BTreeMap<&str, &SpendGroup> =
+            report.groups.iter().map(|g| (g.key.as_str(), g)).collect();
+        assert_eq!(
+            by_key["account=unknown-account"]
+                .usage
+                .known()
+                .input()
+                .value(),
+            11,
+            "a cyclic parent chain terminates unknown"
+        );
     }
 
     /// The two new dimensions key off what the ledger already carries, and fall
@@ -2283,7 +2766,9 @@ mod tests {
                 &self,
                 account: Option<&str>,
                 provider: Option<&str>,
+                _priced_model: Option<&PricedModelRef>,
                 _credits: Option<&Derivation<Credits>>,
+                _usage: &UsageVector,
             ) -> Result<WindowEquivalentDerivation, Error> {
                 let Some(account) = account else {
                     return Ok(WindowEquivalentDerivation::unavailable(
@@ -2305,7 +2790,9 @@ mod tests {
                             PercentagePoints::new(upper).unwrap(),
                         )
                         .unwrap(),
-                        calibration_id: WindowCalibrationId::new(calibration_id),
+                        basis: crate::report::WindowEquivalentBasis::Calibration(
+                            WindowCalibrationId::new(calibration_id),
+                        ),
                         coverage: CoverageCompleteness::Complete,
                         quality: EvidenceQuality::Estimated {
                             methods: [EstimatorId::new(calibration_id.to_string())]
@@ -2442,6 +2929,75 @@ mod tests {
         assert!(explain.contains("spend_canonical_records"));
         assert!(explain.contains("spend_replayed_occurrences"));
         assert!(explain.contains("spend_heuristic_identities"));
+    }
+
+    #[test]
+    fn reconstructed_only_is_estimated_and_mixing_reported_usage_is_mixed() {
+        let (_root, conn) = canonical_conn("reconstructed-composition");
+        seed_session(&conn, "s1");
+        let day = UtcDate::parse("2026-08-25").unwrap().start().unix_nanos();
+        seed_canonical(
+            &conn,
+            "estimated",
+            day + 1,
+            "s1",
+            "reconstructed:agy-character-count:1",
+            &[("input", 34_492), ("output", 2)],
+        );
+        crate::store::ingestion_generation::advance(&conn).unwrap();
+
+        let estimated = assemble_canonical(
+            &conn,
+            window("2026-08-25", 1),
+            now(),
+            Vec::new(),
+            false,
+            None,
+            None,
+            CreditReporting::NotRequested,
+            &crate::config::ModelTable::default(),
+        )
+        .unwrap();
+        match estimated.groups[0].usage.quality() {
+            EvidenceQuality::Estimated {
+                methods,
+                uncertainty,
+            } => {
+                assert_eq!(
+                    methods,
+                    &BTreeSet::from([EstimatorId::new("reconstructed:agy-character-count:1",)])
+                );
+                assert_eq!(uncertainty, &None);
+            }
+            quality @ (EvidenceQuality::Measured | EvidenceQuality::Mixed { .. }) => {
+                panic!("an agy-only aggregate must be estimated, got {quality:?}")
+            }
+        }
+
+        seed_canonical(
+            &conn,
+            "measured",
+            day + 2,
+            "s1",
+            "reported",
+            &[("input", 10), ("output", 5)],
+        );
+        let mixed = assemble_canonical(
+            &conn,
+            window("2026-08-25", 1),
+            now(),
+            Vec::new(),
+            false,
+            None,
+            None,
+            CreditReporting::NotRequested,
+            &crate::config::ModelTable::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            mixed.groups[0].usage.quality(),
+            EvidenceQuality::Mixed { .. }
+        ));
     }
 
     /// `--group-by task` reads the tracker's claim/release timeline and
@@ -2598,7 +3154,10 @@ mod tests {
                 model: model.to_string(),
                 token_class: crate::domain::rate_card::TokenClass::Input,
                 rate_micros,
-                currency: crate::domain::rate_card::CurrencyCode::Usd,
+                denomination: crate::domain::rate_card::RateDenomination::Money(
+                    crate::domain::rate_card::CurrencyCode::Usd,
+                ),
+                window_estimate: None,
                 billing_basis: crate::domain::rate_card::BillingBasis::PerMillionTokens,
                 effective_start: UtcDate::parse("2026-08-01").unwrap(),
                 effective_end: None,
@@ -2822,6 +3381,511 @@ mod tests {
         crate::presentation::validate_spend_report_json(&json).unwrap();
     }
 
+    /// The `[[models]]` table for the printable-name and slot tests
+    /// (`aub-2mrh`): one flash rule with a name, plus the kimi neighbours
+    /// that prove a regex would strip the wrong suffix.
+    fn named_flash_table() -> crate::config::ModelTable {
+        crate::config::ModelTable::new(vec![
+            crate::config::ModelRule::new_with_name(
+                "glm-5.3-flash*",
+                "ollama",
+                "glm-5.3-flash",
+                Some("GLM 5.3 Flash".to_string()),
+            )
+            .unwrap(),
+            crate::config::ModelRule::new("kimi-k3*", "ollama", "kimi-k3").unwrap(),
+            crate::config::ModelRule::new("kimi-k2.7*", "ollama", "kimi-k2.7-code").unwrap(),
+        ])
+        .unwrap()
+    }
+
+    /// The four operator-chosen names round-trip through the text renderer
+    /// while the group key keeps the priced id the JSON emits (`aub-2mrh`).
+    /// The planted negative is the same table without names, which prints
+    /// the raw (here priced, since the exact patterns equal their models)
+    /// ids instead.
+    #[test]
+    fn the_four_operator_names_round_trip_while_the_key_keeps_the_priced_id() {
+        let table = crate::config::ModelTable::new(vec![
+            crate::config::ModelRule::new_with_name(
+                "claude-opus-5",
+                "anthropic",
+                "claude-opus-5",
+                Some("Opus 5".to_string()),
+            )
+            .unwrap(),
+            crate::config::ModelRule::new_with_name(
+                "claude-fable-5-1",
+                "anthropic",
+                "claude-fable-5-1",
+                Some("Fable 5.1".to_string()),
+            )
+            .unwrap(),
+            crate::config::ModelRule::new_with_name(
+                "claude-haiku-4-5-20251001",
+                "anthropic",
+                "claude-haiku-4-5-20251001",
+                Some("Haiku 4.5".to_string()),
+            )
+            .unwrap(),
+            crate::config::ModelRule::new_with_name(
+                "gpt-5.6-luna",
+                "openai",
+                "gpt-5.6-luna",
+                Some("GPT 5.6 Luna".to_string()),
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+        let (_root, conn) = canonical_conn("canonical-four-names");
+        seed_session(&conn, "s1");
+        let day = UtcDate::parse("2026-08-25").unwrap().start().unix_nanos();
+        for (index, id) in [
+            "claude-opus-5",
+            "claude-fable-5-1",
+            "claude-haiku-4-5-20251001",
+            "gpt-5.6-luna",
+        ]
+        .iter()
+        .enumerate()
+        {
+            seed_canonical_with_model(
+                &conn,
+                &format!("e-{index}"),
+                day + 10 + index as i64,
+                "s1",
+                "reported",
+                &[("input", 10)],
+                Some(id),
+            );
+        }
+        let report = assemble_canonical(
+            &conn,
+            window("2026-08-25", 1),
+            now(),
+            vec![SpendGrouping::Model],
+            false,
+            None,
+            None,
+            CreditReporting::NotRequested,
+            &table,
+        )
+        .unwrap();
+        assert_eq!(report.groups.len(), 4);
+        let by_display: BTreeMap<&str, &SpendGroup> = report
+            .groups
+            .iter()
+            .map(|group| (group.display.as_deref().unwrap_or(""), group))
+            .collect();
+        for name in ["Opus 5", "Fable 5.1", "Haiku 4.5", "GPT 5.6 Luna"] {
+            assert!(by_display.contains_key(name), "missing {name}");
+        }
+        let text = crate::presentation::render_spend_report(&report);
+        for name in ["Opus 5", "Fable 5.1", "Haiku 4.5", "GPT 5.6 Luna"] {
+            assert!(text.contains(name), "{text}");
+        }
+        let json = crate::presentation::spend_json(&report, crate::logging::RunId::new(now()));
+        for raw in [
+            "claude-opus-5",
+            "claude-fable-5-1",
+            "claude-haiku-4-5-20251001",
+            "gpt-5.6-luna",
+        ] {
+            assert!(json.contains(raw), "JSON keeps the raw key {raw}: {json}");
+        }
+        assert!(
+            !json.contains("Opus 5"),
+            "the display name must not reach the JSON: {json}"
+        );
+        crate::presentation::validate_spend_report_json(&json).unwrap();
+    }
+
+    /// No reasoning-effort marker reaches the model column: one
+    /// `glm-5.3-flash*` rule named `GLM 5.3 Flash` covers `-max`, `-high`
+    /// and no marker, all print the name, and `--group-by model` returns one
+    /// row for the three, not three rows (`aub-2mrh`).
+    #[test]
+    fn no_reasoning_effort_reaches_the_model_column() {
+        let (_root, conn) = canonical_conn("canonical-no-effort");
+        seed_session(&conn, "s1");
+        let day = UtcDate::parse("2026-08-25").unwrap().start().unix_nanos();
+        for (index, id) in [
+            "glm-5.3-flash-max-k2",
+            "glm-5.3-flash-high-k2",
+            "glm-5.3-flash-k1",
+        ]
+        .iter()
+        .enumerate()
+        {
+            seed_canonical_with_model(
+                &conn,
+                &format!("e-{index}"),
+                day + 10 + index as i64,
+                "s1",
+                "reported",
+                &[("input", 10)],
+                Some(id),
+            );
+        }
+        let report = assemble_canonical(
+            &conn,
+            window("2026-08-25", 1),
+            now(),
+            vec![SpendGrouping::Model],
+            false,
+            None,
+            None,
+            CreditReporting::NotRequested,
+            &named_flash_table(),
+        )
+        .unwrap();
+        assert_eq!(
+            report.groups.len(),
+            1,
+            "the three efforts are one row, not three"
+        );
+        assert_eq!(report.groups[0].display.as_deref(), Some("GLM 5.3 Flash"));
+        assert_eq!(report.groups[0].key.as_str(), "model=glm-5.3-flash");
+        let text = crate::presentation::render_spend_report(&report);
+        assert!(text.contains("GLM 5.3 Flash"), "{text}");
+        assert!(!text.contains("-max"), "{text}");
+        assert!(!text.contains("-high"), "{text}");
+    }
+
+    /// The key slot becomes the account: `glm-5.3-flash-max-k1/-k2/-k3`
+    /// become one model row and three accounts `ollama-k1`, `ollama-k2`,
+    /// `ollama-k3` (`aub-2mrh`). The model key keeps the priced id without
+    /// the suffix; the account key carries `<vendor>-<slot>`.
+    #[test]
+    fn the_key_slot_becomes_three_vendor_slot_accounts_under_one_model_row() {
+        let (_root, conn) = canonical_conn("canonical-slot-accounts");
+        seed_session(&conn, "s1");
+        let day = UtcDate::parse("2026-08-25").unwrap().start().unix_nanos();
+        for (index, id) in [
+            "glm-5.3-flash-max-k1",
+            "glm-5.3-flash-max-k2",
+            "glm-5.3-flash-max-k3",
+        ]
+        .iter()
+        .enumerate()
+        {
+            seed_canonical_with_model(
+                &conn,
+                &format!("e-{index}"),
+                day + 10 + index as i64,
+                "s1",
+                "reported",
+                &[("input", 10)],
+                Some(id),
+            );
+        }
+        let model_report = assemble_canonical(
+            &conn,
+            window("2026-08-25", 1),
+            now(),
+            vec![SpendGrouping::Model],
+            false,
+            None,
+            None,
+            CreditReporting::NotRequested,
+            &named_flash_table(),
+        )
+        .unwrap();
+        assert_eq!(model_report.groups.len(), 1);
+        assert_eq!(model_report.groups[0].key.as_str(), "model=glm-5.3-flash");
+        let account_report = assemble_canonical(
+            &conn,
+            window("2026-08-25", 1),
+            now(),
+            vec![SpendGrouping::Account],
+            false,
+            None,
+            None,
+            CreditReporting::NotRequested,
+            &named_flash_table(),
+        )
+        .unwrap();
+        let mut keys: Vec<&str> = account_report
+            .groups
+            .iter()
+            .map(|group| group.key.as_str())
+            .collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec![
+                "account=ollama-k1",
+                "account=ollama-k2",
+                "account=ollama-k3"
+            ]
+        );
+    }
+
+    /// `kimi-k3` is not a slot: with no rule declaring it one, it stays the
+    /// model id `kimi-k3` and its account is unchanged (`aub-2mrh`). This is
+    /// a test, not a comment: the positive beside it (`kimi-k3-max-k1`)
+    /// differs only in carrying a slot the same rule covers.
+    #[test]
+    fn kimi_k3_is_not_a_slot_while_its_suffixed_neighbour_is() {
+        let (_root, conn) = canonical_conn("canonical-kimi-negative");
+        seed_session(&conn, "s1");
+        let day = UtcDate::parse("2026-08-25").unwrap().start().unix_nanos();
+        seed_canonical_with_model(
+            &conn,
+            "e-kimi",
+            day + 10,
+            "s1",
+            "reported",
+            &[("input", 10)],
+            Some("kimi-k3"),
+        );
+        seed_canonical_with_model(
+            &conn,
+            "e-kimi-slot",
+            day + 20,
+            "s1",
+            "reported",
+            &[("input", 10)],
+            Some("kimi-k3-max-k1"),
+        );
+        let model_report = assemble_canonical(
+            &conn,
+            window("2026-08-25", 1),
+            now(),
+            vec![SpendGrouping::Model],
+            false,
+            None,
+            None,
+            CreditReporting::NotRequested,
+            &named_flash_table(),
+        )
+        .unwrap();
+        let mut keys: Vec<&str> = model_report
+            .groups
+            .iter()
+            .map(|group| group.key.as_str())
+            .collect();
+        keys.sort();
+        assert_eq!(keys, vec!["model=kimi-k3"]);
+        let account_report = assemble_canonical(
+            &conn,
+            window("2026-08-25", 1),
+            now(),
+            vec![SpendGrouping::Account],
+            false,
+            None,
+            None,
+            CreditReporting::NotRequested,
+            &named_flash_table(),
+        )
+        .unwrap();
+        let mut account_keys: Vec<&str> = account_report
+            .groups
+            .iter()
+            .map(|group| group.key.as_str())
+            .collect();
+        account_keys.sort();
+        assert_eq!(
+            account_keys,
+            vec!["account=ollama-k1", "account=unknown-account"],
+            "kimi-k3 keeps its marker account while its neighbour reports its slot"
+        );
+    }
+
+    /// An id with a slot but matching no rule keeps its raw id and stays
+    /// `unknown-account` (`aub-2mrh`): nothing declares its vendor, so
+    /// nothing is guessed at.
+    #[test]
+    fn an_unmatched_slot_keeps_its_raw_id_and_stays_unknown_account() {
+        let (_root, conn) = canonical_conn("canonical-unmatched-slot");
+        seed_session(&conn, "s1");
+        let day = UtcDate::parse("2026-08-25").unwrap().start().unix_nanos();
+        seed_canonical_with_model(
+            &conn,
+            "e-unknown",
+            day + 10,
+            "s1",
+            "reported",
+            &[("input", 10)],
+            Some("mystery-model-k2"),
+        );
+        let model_report = assemble_canonical(
+            &conn,
+            window("2026-08-25", 1),
+            now(),
+            vec![SpendGrouping::Model],
+            false,
+            None,
+            None,
+            CreditReporting::NotRequested,
+            &named_flash_table(),
+        )
+        .unwrap();
+        assert_eq!(model_report.groups.len(), 1);
+        assert_eq!(
+            model_report.groups[0].key.as_str(),
+            "model=mystery-model-k2"
+        );
+        assert_eq!(model_report.groups[0].display, None);
+        assert_eq!(
+            model_report.unmapped_models.get("mystery-model-k2"),
+            Some(&1)
+        );
+        let account_report = assemble_canonical(
+            &conn,
+            window("2026-08-25", 1),
+            now(),
+            vec![SpendGrouping::Account],
+            false,
+            None,
+            None,
+            CreditReporting::NotRequested,
+            &named_flash_table(),
+        )
+        .unwrap();
+        assert_eq!(account_report.groups.len(), 1);
+        assert_eq!(
+            account_report.groups[0].key.as_str(),
+            "account=unknown-account"
+        );
+    }
+
+    /// Account groups as `(key, input)` pairs, sorted by key, for the
+    /// opencode prefix-account cases (`aub-oo34`).
+    fn opencode_account_inputs(
+        conn: &rusqlite::Connection,
+        models: &crate::config::ModelTable,
+    ) -> Vec<(String, u64)> {
+        let report = assemble_canonical(
+            conn,
+            window("2026-09-21", 1),
+            now(),
+            vec![SpendGrouping::Account],
+            false,
+            None,
+            None,
+            CreditReporting::NotRequested,
+            models,
+        )
+        .unwrap();
+        let mut pairs: Vec<(String, u64)> = report
+            .groups
+            .iter()
+            .map(|group| {
+                (
+                    group.key.as_str().to_string(),
+                    group.usage.known().input().value(),
+                )
+            })
+            .collect();
+        pairs.sort();
+        pairs
+    }
+
+    /// One opencode session that switches from the Go plan to a free Zen
+    /// model between two messages bills each message to its own plan
+    /// (`aub-oo34`). The session carries no marker, which is the shape of
+    /// every opencode session from before the marker plugin: nothing is left
+    /// under `unknown-account`.
+    #[test]
+    fn one_opencode_session_splits_across_go_and_free_by_model_prefix() {
+        let (_root, conn) = canonical_conn("opencode-mixed-session");
+        seed_session_in_harness(&conn, "opencode", "s-mix");
+        let day = UtcDate::parse("2026-09-21").unwrap().start().unix_nanos();
+        seed_event_in_harness(
+            &conn,
+            "opencode",
+            "e-go",
+            day + 10,
+            "s-mix",
+            Some("opencode-go/muse-spark-1.3-contributor"),
+            &[("input", 11)],
+        );
+        seed_event_in_harness(
+            &conn,
+            "opencode",
+            "e-free",
+            day + 20,
+            "s-mix",
+            Some("opencode/muse-spark-1.3-contributor-free"),
+            &[("input", 13)],
+        );
+        assert_eq!(
+            opencode_account_inputs(&conn, &crate::config::ModelTable::default()),
+            vec![
+                ("account=opencode-free".to_string(), 13),
+                ("account=opencode-go".to_string(), 11),
+            ]
+        );
+    }
+
+    /// The prefix outranks the marker (`aub-oo34`): a session the plugin
+    /// marked `opencode-go` whose messages all ran a free Zen model bills
+    /// every one of them to `opencode-free`.
+    #[test]
+    fn the_opencode_prefix_account_beats_the_session_marker() {
+        let (_root, conn) = canonical_conn("opencode-prefix-beats-marker");
+        seed_session_in_harness(&conn, "opencode", "s-marked");
+        let day = UtcDate::parse("2026-09-21").unwrap().start().unix_nanos();
+        seed_marker_in_harness(&conn, "opencode", "s-marked", "opencode-go", day + 1);
+        for (index, input) in [5_u64, 7].into_iter().enumerate() {
+            seed_event_in_harness(
+                &conn,
+                "opencode",
+                &format!("e-free-{index}"),
+                day + 10 + index as i64,
+                "s-marked",
+                Some("opencode/muse-spark-1.3-contributor-free"),
+                &[("input", input)],
+            );
+        }
+        assert_eq!(
+            opencode_account_inputs(&conn, &crate::config::ModelTable::default()),
+            vec![("account=opencode-free".to_string(), 12)]
+        );
+    }
+
+    /// The planted negative for the prefix rule (`aub-oo34`): claude-code,
+    /// codex and pi events keep exactly the accounts their markers and the
+    /// key-slot rule gave them, including the unmarked session under
+    /// `unknown-account`. A rule that matched more than the two opencode
+    /// prefixes would move one of these.
+    #[test]
+    fn the_opencode_prefix_rule_moves_no_claude_codex_or_pi_event() {
+        let (_root, conn) = canonical_conn("opencode-prefix-negative");
+        let day = UtcDate::parse("2026-09-21").unwrap().start().unix_nanos();
+        let fixtures: &[(&str, &str, Option<&str>, &str, u64)] = &[
+            ("claude-code", "s-claude", Some("work"), "claude-opus-5", 3),
+            ("codex", "s-codex", Some("research"), "gpt-5.6-terra", 5),
+            ("pi", "s-pi-slot", Some("work"), "glm-5.3-flash-max-k2", 7),
+            ("pi", "s-pi", None, "deepseek-v4-pro-high", 11),
+        ];
+        for (harness, session, marker, model, input) in fixtures {
+            seed_session_in_harness(&conn, harness, session);
+            if let Some(account) = marker {
+                seed_marker_in_harness(&conn, harness, session, account, day + 1);
+            }
+            seed_event_in_harness(
+                &conn,
+                harness,
+                &format!("e-{session}"),
+                day + 10,
+                session,
+                Some(model),
+                &[("input", *input)],
+            );
+        }
+        assert_eq!(
+            opencode_account_inputs(&conn, &named_flash_table()),
+            vec![
+                ("account=ollama-k2".to_string(), 7),
+                ("account=research".to_string(), 5),
+                ("account=unknown-account".to_string(), 11),
+                ("account=work".to_string(), 3),
+            ]
+        );
+    }
+
     /// A weekday afternoon prices at the peak and a Saturday afternoon at
     /// the default, through the whole canonical pipeline: the ledger, the
     /// model table, the book and the day groups (aub-pwtn).
@@ -2994,6 +4058,7 @@ mod tests {
             &BTreeMap::new(),
             None,
             &mut window_provenance,
+            &crate::config::ModelTable::default(),
         )
         .unwrap();
 
@@ -3042,7 +4107,10 @@ mod tests {
                 model: "model-1".to_string(),
                 token_class: crate::domain::rate_card::TokenClass::Input,
                 rate_micros: 3_000_000,
-                currency: crate::domain::rate_card::CurrencyCode::Usd,
+                denomination: crate::domain::rate_card::RateDenomination::Money(
+                    crate::domain::rate_card::CurrencyCode::Usd,
+                ),
+                window_estimate: None,
                 billing_basis: crate::domain::rate_card::BillingBasis::PerMillionTokens,
                 effective_start: UtcDate::parse("2026-08-01").unwrap(),
                 effective_end: None,

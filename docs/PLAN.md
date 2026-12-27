@@ -13,7 +13,7 @@ It does not collapse those quantities into one number. It gives them one chain o
 custody, one attribution model, one provenance system, and explicitly versioned
 conversion witnesses where one axis must be related to another.
 
-**Status:** pre-implementation design
+**Status:** implemented design; last reconciled against the running system on 2026-09-26
 **Language:** Rust, edition 2024
 **Form:** single-shot CLI binary; no daemon, server, container, or async runtime
 **Purpose:** one trustworthy ledger for LLM consumption, joining reconstructible token spend with irrecoverable provider quota observations
@@ -2894,7 +2894,10 @@ It may become unusable because:
 * plan tier changed;
 * provider or window semantics changed;
 * the referenced cost model was superseded for good reason;
-* passive validation shows statistically significant drift;
+* passive validation shows statistically significant drift (not implemented
+  yet: no drift test exists, so no calibration leaves `Current` by drift
+  today; the review horizon is the only time-based reason, and the design
+  bead for the test is `aub-2kam`);
 * the configured review horizon expired.
 
 An adapter implementation upgrade alone never invalidates a calibration. Only a
@@ -5054,11 +5057,14 @@ The critical invariants are:
     credits, never against the lowest remaining percentage alone.
 27. Coverage denominators come from the sampling policy that was in force over the
     interval, never from current configuration.
-28. At most one rate card is in force per vendor, model, token class and
-    instant.
+28. At most one rate card is in force per vendor, model, token class, billing
+    basis, window and instant: a money card and a percent-of-window card for
+    one class coexist, and a money card has no window.
 29. A multivariate coefficient is only ever recorded as a candidate, one per
     token kind the experiment premise named, and never activated by the fit
     command.
+30. A window figure derived from a rate-card estimate is labelled estimated on
+    every surface and never outranks a current calibration.
 
 These are more important than most implementation choices.
 
@@ -5386,7 +5392,7 @@ default_interval = "5m"
 # reset_edge_lead must strictly exceed the 1m scheduler tick
 reset_edge_lead = "120s"
 request_timeout = "5s"
-command_budget = "8s"
+command_budget = "30s"
 
 [freshness]
 meter = "12m"
@@ -5447,7 +5453,9 @@ aub work-primary auth!
 aub work-primary ~38% · stale 9m · collector interrupted
 
 # Never successfully observed
-aub work-primary ? · stale · no successful sample
+aub status
+  work-primary  anthropic
+    ? · stale · no successful sample
 
 # Projection itself missing
 aub ?

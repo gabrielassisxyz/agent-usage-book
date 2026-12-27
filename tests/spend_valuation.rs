@@ -8,7 +8,8 @@ use agent_usage_book::domain::provenance::{
     CostModelId, DerivationId, EvidenceId, QuerySemantics, RateCardId, WitnessId,
 };
 use agent_usage_book::domain::rate_card::{
-    BillingBasis, CurrencyCode, Publication, RateCard, RateCardDraft, ReviewDuePolicy, TokenClass,
+    BillingBasis, CurrencyCode, Publication, RateCard, RateCardDraft, RateDenomination,
+    ReviewDuePolicy, TokenClass,
 };
 use agent_usage_book::domain::time::{UtcDate, UtcTimestamp};
 use agent_usage_book::domain::tokens::{
@@ -49,8 +50,9 @@ fn helper_card(
             model: model.to_string(),
             token_class,
             rate_micros,
-            currency,
+            denomination: RateDenomination::Money(currency),
             billing_basis: BillingBasis::PerMillionTokens,
+            window_estimate: None,
             effective_start: UtcDate::parse(start).expect("valid start date"),
             effective_end: end.map(|d| UtcDate::parse(d).expect("valid end date")),
             schedule: None,
@@ -181,14 +183,18 @@ fn integration_unvalued_spend_with_no_rate_cards_produces_complete_report() {
 
     // Text rendering: unvalued run omits valuation header clause and monetary columns
     let text = render_spend_report(&report);
-    assert!(
-        text.contains(
-            "spend from 2026-08-25 to 2026-08-26 (UTC days, end exclusive), grouped by day"
-        )
-    );
+    assert!(text.contains("spend · 2026-08-25 → 2026-08-25 · 1 day UTC · by day"));
     assert!(!text.contains("valued at API list-price equivalent"));
     assert!(!text.contains("API list-price equivalent"));
-    assert!(text.contains("day=2026-08-25  input 1000 tokens · output 500 tokens · cache read 200 tokens · cache write 100 tokens (complete)"));
+    assert_eq!(
+        spend_row_cells(&text, "2026-08-25"),
+        ["2026-08-25", "1.0k", "500", "200", "100"],
+        "the unvalued row carries the four compact counts and no $ cell: {text}"
+    );
+    assert!(
+        !text.contains('\u{25d0}'),
+        "a complete group carries no partial marker: {text}"
+    );
 
     // JSON rendering: unvalued run omits api_list_price_equivalent and rate_card_version
     let run = RunId::from_string("run-unvalued".to_string());
@@ -299,11 +305,33 @@ fn integration_requested_valuation_unavailable_renders_unavailable_form() {
     // Text rendering: renders unavailable form and keeps other dimensions intact
     let text = render_spend_report(&report);
     assert!(text.contains("valued at API list-price equivalent"));
-    assert!(text.contains(
-        "input 10000 tokens · output 5000 tokens · cache read 1000 tokens · cache write 2000 tokens"
-    ));
+    assert_eq!(
+        spend_row_cells(&text, "2026-08-25"),
+        [
+            "2026-08-25",
+            "10000",
+            "5000",
+            "1000",
+            "2000",
+            "known",
+            "0.11"
+        ],
+        "a valued report keeps exact token cells next to the unavailable valuation: {text}"
+    );
     assert!(text.contains("API list-price equivalent unavailable"));
-    assert!(text.contains("(complete)"));
+    let lines = text.lines().collect::<Vec<_>>();
+    let row = lines
+        .iter()
+        .position(|line| line.starts_with("\u{2502}  2026-08-25 "))
+        .expect("the group row is rendered");
+    assert!(
+        lines[row + 1].contains("API list-price equivalent unavailable"),
+        "the unavailable form sits under its own row: {text}"
+    );
+    assert!(
+        !text.contains('\u{25d0}'),
+        "a complete group carries no partial marker: {text}"
+    );
     // Neither prints a monetary zero for the missing rate
     assert!(!text.contains("$0.00"));
 
@@ -460,9 +488,12 @@ fn unit_stale_rate_card_reported_by_doctor_and_noted_on_valued_report() {
     .with_stale_rate_card_note(Some(stale_note));
 
     let text = render_spend_report(&report);
-    assert!(text.contains(
-        "note: rate card review is due (configured review-due date 2026-08-31 has passed)"
-    ));
+    assert!(
+        spend_box_inner_text(&text).contains(
+            "note: rate card review is due (configured review-due date 2026-08-31 has passed)"
+        ),
+        "{text}"
+    );
     assert!(text.contains("valued at API list-price equivalent"));
 
     let json_str = spend_json(&report, RunId::from_string("run-stale".to_string()));
@@ -762,4 +793,30 @@ fn golden_explain_names_each_card_with_its_schedule() {
         "{json_str}"
     );
     validate_spend_report_json(&json_str).expect("rate-cards JSON must validate");
+}
+
+/// The whitespace-separated cells of the boxed spend table row whose first cell is
+/// `label`. Matching whole cells rather than substrings keeps a count from passing
+/// because an unrelated number happens to contain it.
+fn spend_row_cells(text: &str, label: &str) -> Vec<String> {
+    text.lines()
+        .map(|line| line.trim_matches(|c: char| c == '\u{2502}' || c == ' '))
+        .map(|inner| {
+            inner
+                .split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .find(|cells| cells.first().map(String::as_str) == Some(label))
+        .unwrap_or_else(|| panic!("no spend row labelled {label}: {text}"))
+}
+
+/// The box's content with rails and padding removed and lines joined by one
+/// space, so a note the renderer wrapped inside the box reads as one sentence.
+fn spend_box_inner_text(text: &str) -> String {
+    text.lines()
+        .map(|line| line.trim_matches(|c: char| c == '\u{2502}' || c == ' '))
+        .filter(|inner| !inner.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }

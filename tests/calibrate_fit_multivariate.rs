@@ -590,6 +590,215 @@ fn multivariate_fit_records_a_candidate_and_never_activates() {
     );
 }
 
+/// The `aub-ks5n` premise rule through the binary: a joint premise begins
+/// with no `--cost-model` on a ledger holding no cost model at all, and
+/// `status`, `end` and `fit` all work on it, with `fit` recording a
+/// multivariate candidate. Every command here is its own process; the
+/// readings between them are stored rows standing in for scheduler samples.
+#[test]
+fn joint_premise_begins_ends_and_fits_with_no_cost_model_in_the_ledger() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    const JOINT_EXPERIMENT: &str = "exp-joint-no-model";
+    let now_nanos = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time must be readable")
+            .as_nanos() as i64
+    };
+    let state = StateDir::new();
+    std::fs::write(
+        state.path().join("aub.toml"),
+        "[[accounts]]\nname = \"bianca\"\nprovider = \"anthropic\"\nplan_tier = \"max-5x\"\n",
+    )
+    .expect("config must be writable");
+    let fixture = parse_fixture(INDEPENDENT_ARMS);
+
+    // One settled baseline reading a minute in the past, then `begin` with a
+    // four-kind premise and no `--cost-model` as its own process.
+    let baseline_at = now_nanos() - 60 * SECOND;
+    {
+        let conn = open_test_ledger(&state);
+        let chain = meter_chain(&conn);
+        reading(&conn, &chain, baseline_at, BASELINE_PPM);
+    }
+    let begin = run_aub(
+        &state,
+        &[
+            "calibrate",
+            "--account",
+            ACCOUNT,
+            "begin",
+            "--window",
+            WINDOW,
+            "--expect-kinds",
+            "input,output,cache_read,cache_write",
+            "--experiment",
+            JOINT_EXPERIMENT,
+            "--assert-exclusive",
+        ],
+    );
+    let begin_stdout = String::from_utf8_lossy(&begin.stdout).into_owned();
+    let begin_stderr = String::from_utf8_lossy(&begin.stderr).into_owned();
+    assert_eq!(
+        begin.status.code(),
+        Some(0),
+        "begin must succeed with no cost model.\nstdout: {begin_stdout}\nstderr: {begin_stderr}"
+    );
+    assert!(
+        begin_stdout.contains(&format!("experiment={JOINT_EXPERIMENT}")),
+        "begin must print the premise:\n{begin_stdout}"
+    );
+    assert!(
+        begin_stdout.contains("cost_model=none"),
+        "begin must print the sentinel:\n{begin_stdout}"
+    );
+    assert!(
+        begin_stdout.contains("expect_kinds=input,output,cache_read,cache_write"),
+        "begin must print the premise kinds:\n{begin_stdout}"
+    );
+    {
+        let conn = open_test_ledger(&state);
+        assert_eq!(
+            count(&conn, "SELECT COUNT(*) FROM cost_model"),
+            0,
+            "the ledger must hold no cost model at all"
+        );
+        let stored: String = conn
+            .query_row(
+                "SELECT cost_model_id FROM calibration_controlled_run WHERE experiment_id = ?1",
+                [JOINT_EXPERIMENT],
+                |row| row.get(0),
+            )
+            .expect("the run must be recorded");
+        assert_eq!(stored, "none");
+    }
+
+    // The burst between the two boundaries: one usage event per block, each
+    // followed by a lagging reading and two settled ones, stamped after the
+    // recorded `started_at` so the run's own frame holds them.
+    let started_at: i64 = {
+        let conn = open_test_ledger(&state);
+        conn.query_row(
+            "SELECT started_at FROM calibration_controlled_run WHERE experiment_id = ?1",
+            [JOINT_EXPERIMENT],
+            |row| row.get(0),
+        )
+        .expect("the run must be recorded")
+    };
+    {
+        let conn = open_test_ledger(&state);
+        let chain = meter_chain(&conn);
+        attribute_session(&conn, BURST_SESSION, ACCOUNT, baseline_at);
+        let mut cumulative_ppm = BASELINE_PPM as f64;
+        let mut t = started_at + SECOND / 1_000;
+        for (index, block) in fixture.blocks.iter().enumerate() {
+            spend(&conn, t, 1_000_000 + index, block);
+            let movement: f64 = block
+                .counts
+                .iter()
+                .map(|(kind, count)| {
+                    let truth = fixture
+                        .truth_ppm_per_token
+                        .iter()
+                        .find(|(k, _)| k == kind)
+                        .map(|(_, v)| *v)
+                        .unwrap();
+                    truth * *count as f64
+                })
+                .sum();
+            let settled = cumulative_ppm + movement;
+            reading(
+                &conn,
+                &chain,
+                t + 2 * SECOND / 1_000,
+                (cumulative_ppm + movement / 2.0).round() as i64,
+            );
+            reading(
+                &conn,
+                &chain,
+                t + 4 * SECOND / 1_000,
+                settled.round() as i64,
+            );
+            reading(
+                &conn,
+                &chain,
+                t + 6 * SECOND / 1_000,
+                settled.round() as i64,
+            );
+            cumulative_ppm = settled;
+            t += 10 * SECOND / 1_000;
+        }
+        // `end` stamps the real instant it runs, so wait until the wall
+        // clock has passed the last block before closing the boundary.
+        while now_nanos() <= t {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    let status_running = run_aub(
+        &state,
+        &["calibrate", "status", "--experiment", JOINT_EXPERIMENT],
+    );
+    let status_stdout = String::from_utf8_lossy(&status_running.stdout).into_owned();
+    assert_eq!(
+        status_running.status.code(),
+        Some(0),
+        "status must work on the joint run: {status_stdout}"
+    );
+    assert!(status_stdout.contains("phase=running"), "{status_stdout}");
+
+    let end = run_aub(
+        &state,
+        &["calibrate", "end", "--experiment", JOINT_EXPERIMENT],
+    );
+    let end_stdout = String::from_utf8_lossy(&end.stdout).into_owned();
+    let end_stderr = String::from_utf8_lossy(&end.stderr).into_owned();
+    assert_eq!(
+        end.status.code(),
+        Some(0),
+        "end must work on the joint run.\nstdout: {end_stdout}\nstderr: {end_stderr}"
+    );
+
+    let fit = run_aub(
+        &state,
+        &[
+            "calibrate",
+            "fit",
+            "--experiment",
+            JOINT_EXPERIMENT,
+            "--format",
+            "json",
+        ],
+    );
+    let fit_stdout = String::from_utf8_lossy(&fit.stdout).into_owned();
+    let fit_stderr = String::from_utf8_lossy(&fit.stderr).into_owned();
+    assert_eq!(
+        fit.status.code(),
+        Some(0),
+        "fit must work on the joint run.\nstdout: {fit_stdout}\nstderr: {fit_stderr}"
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(fit_stdout.trim()).expect("fit stdout must be JSON");
+    assert_eq!(json["fit_kind"], "multivariate");
+    assert_eq!(json["experiment_id"], JOINT_EXPERIMENT);
+    let conn = open_test_ledger(&state);
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT COUNT(*) FROM window_calibration_multivariate_candidate"
+        ),
+        1,
+        "fit must record a multivariate candidate"
+    );
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT COUNT(*) FROM window_calibration_multivariate_coefficient"
+        ),
+        4
+    );
+}
+
 /// The text rendering names every kind and says activation was not performed.
 #[test]
 fn multivariate_fit_text_report_names_each_kind_and_the_gate() {
@@ -741,6 +950,7 @@ fn seed_single_kind_burst(state: &StateDir, end_the_run: bool, decoy_account: bo
         exclusivity_assertion: format!("account {ACCOUNT} reserved for {SINGLE_KIND_EXPERIMENT}"),
     };
     insert_begin(&conn, &run).unwrap();
+    attribute_session(&conn, BURST_SESSION, ACCOUNT, t0);
 
     let mut t = t0 + 60 * SECOND;
     let mut used_ppm = BASELINE_PPM;
@@ -803,10 +1013,15 @@ fn a_single_kind_premise_fits_the_univariate_candidate_from_the_run() {
     );
     let json: serde_json::Value = serde_json::from_str(stdout.trim()).expect("stdout must be JSON");
 
+    // A controlled run adds exactly one key to the univariate contract: the
+    // contamination verdict an experiment-table fit has no run to judge.
+    let mut expected_keys = UNIVARIATE_JSON_KEYS.to_vec();
+    expected_keys.push("contamination");
+    expected_keys.sort_unstable();
     assert_eq!(
         json_keys(&json),
-        UNIVARIATE_JSON_KEYS.to_vec(),
-        "the controlled-run fit reports the univariate contract, with no key added or removed"
+        expected_keys,
+        "the controlled-run fit reports the univariate contract plus its contamination verdict"
     );
     assert_eq!(json["experiment_id"], SINGLE_KIND_EXPERIMENT);
     assert_eq!(json["provider"], "anthropic");
@@ -963,68 +1178,288 @@ fn a_running_experiment_is_refused_before_fitting() {
     assert!(stderr.contains("is still running"), "{stderr}");
 }
 
-/// A joint candidate has one coefficient per token kind and the result table
-/// carries a single scalar, so promotion refuses rather than reducing the
-/// coefficients through a cost model, which would reintroduce the assumption
-/// the joint fit exists to test. The refusal names the bead that owns the
-/// multivariate result shape.
+/// The joint burst's first block spends at this instant.
+const FIRST_BURST_BLOCK_AT: i64 = 1_060 * SECOND;
+
+/// Two readings of a third account's window around the joint burst's first
+/// block, moved by exactly that block's movement under the fixture's truth:
+/// the held-out series a per-kind result is validated against. Seeds the
+/// cost model in force at `begin` too. `unexplained_ppm` is movement added to
+/// the second reading that no token explains.
+fn seed_joint_holdout_readings(state: &StateDir, fixture: &ArmFixture, unexplained_ppm: i64) {
+    let first_block_ppm: f64 = fixture.blocks[0]
+        .counts
+        .iter()
+        .map(|(kind, count)| {
+            let truth = fixture
+                .truth_ppm_per_token
+                .iter()
+                .find(|(k, _)| k == kind)
+                .map(|(_, v)| *v)
+                .unwrap();
+            truth * *count as f64
+        })
+        .sum();
+    let mut conn = open_test_ledger(state);
+    // Activation evaluates the run's contamination, whose flat-credits signal
+    // prices the run's own spend under the cost model in force at `begin`.
+    seed_initial_cost_model(&mut conn, UtcTimestamp::from_unix_nanos(500 * SECOND)).unwrap();
+    let holdout = meter_chain_for(&conn, "holdout");
+    reading(
+        &conn,
+        &holdout,
+        FIRST_BURST_BLOCK_AT - 7 * SECOND,
+        BASELINE_PPM,
+    );
+    reading(
+        &conn,
+        &holdout,
+        FIRST_BURST_BLOCK_AT + 23 * SECOND,
+        BASELINE_PPM + first_block_ppm.round() as i64 + unexplained_ppm,
+    );
+}
+
+fn run_aub_ok(state: &StateDir, args: &[&str]) -> serde_json::Value {
+    let output = run_aub(state, args);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("stdout must be JSON")
+}
+
+/// A joint candidate recorded by `calibrate fit` is promoted to a per-kind
+/// result carrying one coefficient per kind the premise named, the condition
+/// number and the held-out residual, listed by `history` with no lifecycle
+/// event; `activate` refuses it one micro under its condition number, naming
+/// both figures, and accepts it at that number, and only that last step
+/// writes a lifecycle row.
 #[test]
-fn promoting_a_joint_candidate_is_refused_naming_the_successor_bead() {
+fn a_joint_candidate_is_promoted_to_a_per_kind_result_and_activated() {
     let state = StateDir::new();
     let fixture = parse_fixture(INDEPENDENT_ARMS);
     seed_burst(&state, &fixture, TokenKind::ALL.to_vec());
+    seed_joint_holdout_readings(&state, &fixture, 0);
+    let fit = fit_json(&state);
+    let candidate_id = fit["candidate_id"].as_str().unwrap().to_string();
 
-    let fit = run_aub(
-        &state,
-        &[
-            "calibrate",
-            "fit",
-            "--experiment",
-            EXPERIMENT,
-            "--format",
-            "json",
-        ],
-    );
-    assert_eq!(fit.status.code(), Some(0));
-    let json: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&fit.stdout).trim()).unwrap();
-    let candidate_id = json["candidate_id"]
-        .as_str()
-        .expect("a candidate id")
-        .to_string();
+    let conn = open_test_ledger(&state);
+    let training = evidence_of_account(&conn, ACCOUNT);
+    let validation = evidence_of_account(&conn, "holdout");
+    let lifecycle_rows = |conn: &Connection| {
+        count(conn, "SELECT COUNT(*) FROM calibration_lifecycle")
+            + count(
+                conn,
+                "SELECT COUNT(*) FROM calibration_multivariate_lifecycle",
+            )
+    };
+    assert_eq!(lifecycle_rows(&conn), 0);
 
-    let promote = run_aub(
+    let promote = run_aub_ok(
         &state,
         &[
             "calibrate",
             "promote",
             &candidate_id,
             "--training",
-            "ev-training",
+            &training,
             "--validation",
-            "ev-validation",
+            &validation,
+            "--format",
+            "json",
         ],
     );
-    let stderr = String::from_utf8_lossy(&promote.stderr).into_owned();
-    assert_ne!(
-        promote.status.code(),
-        Some(0),
-        "a joint candidate must not be promoted"
-    );
+    let result_id = format!("promoted-{candidate_id}");
+    assert_eq!(promote["calibration_id"], result_id.as_str());
+    assert_eq!(promote["coefficient_shape"], "per_kind");
+    assert_eq!(promote["activated"], false);
     assert!(
-        stderr.contains("no scalar result shape yet"),
-        "the refusal must state why a joint candidate cannot be promoted: {stderr}"
+        promote.get("fitted").is_none(),
+        "a per-kind result carries no scalar coefficient: {promote}"
     );
+    let coefficients = promote["coefficients"].as_array().unwrap();
+    let fitted = fit["coefficients"].as_array().unwrap();
+    assert_eq!(coefficients.len(), fitted.len());
+    for kind in TokenKind::ALL {
+        let promoted = coefficients
+            .iter()
+            .find(|c| c["token_kind"] == kind.label())
+            .unwrap_or_else(|| panic!("no promoted coefficient for {}", kind.label()));
+        let fitted = fitted
+            .iter()
+            .find(|c| c["token_kind"] == kind.label())
+            .unwrap();
+        let micro = |value: &serde_json::Value| (value.as_f64().unwrap() * 1e6).round() as i64;
+        assert_eq!(
+            promoted["estimate"]["value"],
+            micro(&fitted["estimate_ppm_per_token"]).to_string(),
+            "{} estimate",
+            kind.label()
+        );
+        assert_eq!(
+            promoted["interval"]["lower"],
+            micro(&fitted["interval_low_ppm_per_token"]).to_string()
+        );
+        assert_eq!(
+            promoted["interval"]["upper"],
+            micro(&fitted["interval_high_ppm_per_token"]).to_string()
+        );
+    }
+    let condition_micros = fit["condition_number_micros"].as_i64().unwrap();
+    assert_eq!(
+        promote["condition_number"]["value"],
+        condition_micros.to_string()
+    );
+    let held_out: i64 = promote["held_out_residual"]["value"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
     assert!(
-        stderr.contains("aub-multivariate-result-shape-2hvt"),
-        "the refusal must name the bead that owns the multivariate result shape: {stderr}"
+        (0..2_000).contains(&held_out),
+        "the holdout moved by the fixture's truth, so the coefficients predict it closely: {held_out}"
+    );
+    assert_eq!(promote["validation_observations"], 2);
+    assert_eq!(lifecycle_rows(&conn), 0, "promotion never activates");
+
+    let history = run_aub_ok(&state, &["calibrate", "history", "--format", "json"]);
+    let listed = &history["per_kind_entries"][0];
+    assert_eq!(listed["calibration_id"], result_id.as_str());
+    assert_eq!(listed["events"], serde_json::json!([]));
+    assert_eq!(listed["health"], "provisional");
+
+    let activate = |bound: i64| {
+        run_aub(
+            &state,
+            &[
+                "calibrate",
+                "activate",
+                &result_id,
+                "--training",
+                &training,
+                "--validation",
+                &validation,
+                "--max-condition-micros",
+                &bound.to_string(),
+                "--format",
+                "json",
+            ],
+        )
+    };
+    let refused = activate(condition_micros - 1);
+    let stderr = format!(
+        "{}{}",
+        String::from_utf8_lossy(&refused.stderr),
+        String::from_utf8_lossy(&refused.stdout)
+    );
+    assert_ne!(refused.status.code(), Some(0), "over the bound: {stderr}");
+    assert!(
+        stderr.contains(&condition_micros.to_string())
+            && stderr.contains(&(condition_micros - 1).to_string()),
+        "the refusal names the condition number and the bound: {stderr}"
+    );
+    assert_eq!(
+        lifecycle_rows(&conn),
+        0,
+        "a refused activation writes nothing"
     );
 
-    let conn = open_test_ledger(&state);
+    let accepted = activate(condition_micros);
     assert_eq!(
-        count(&conn, "SELECT COUNT(*) FROM window_calibration_result"),
-        0,
-        "a refused promotion records no result"
+        accepted.status.code(),
+        Some(0),
+        "at the bound: {}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT COUNT(*) FROM calibration_multivariate_lifecycle"
+        ),
+        1
+    );
+    assert_eq!(
+        lifecycle_rows(&conn),
+        1,
+        "exactly one row, at the last step"
+    );
+
+    let show = run_aub_ok(&state, &["calibrate", "show", "--format", "json"]);
+    let active = &show["per_kind_entries"][0];
+    assert_eq!(active["calibration_id"], result_id.as_str());
+    assert_eq!(active["is_active"], true);
+    assert_eq!(active["health"], "current");
+    assert_eq!(show["entries"], serde_json::json!([]));
+}
+
+/// The planted negative of the promotion test: the same burst, the same
+/// holdout readings, but the holdout moved 40,000 ppm more than the tokens
+/// between them explain. The held-out residual records that miss rather than
+/// the fit's own residual, and activation under the default one-point bound
+/// refuses it naming the residual and the bound, writing nothing.
+#[test]
+fn a_held_out_series_the_coefficients_miss_is_recorded_and_refused_at_activation() {
+    let state = StateDir::new();
+    let fixture = parse_fixture(INDEPENDENT_ARMS);
+    seed_burst(&state, &fixture, TokenKind::ALL.to_vec());
+    seed_joint_holdout_readings(&state, &fixture, 40_000);
+    let fit = fit_json(&state);
+    let candidate_id = fit["candidate_id"].as_str().unwrap().to_string();
+    let conn = open_test_ledger(&state);
+    let training = evidence_of_account(&conn, ACCOUNT);
+    let validation = evidence_of_account(&conn, "holdout");
+
+    let promote = run_aub_ok(
+        &state,
+        &[
+            "calibrate",
+            "promote",
+            &candidate_id,
+            "--training",
+            &training,
+            "--validation",
+            &validation,
+            "--format",
+            "json",
+        ],
+    );
+    let held_out: i64 = promote["held_out_residual"]["value"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        (38_000..42_000).contains(&held_out),
+        "the residual is the holdout's unexplained movement: {held_out}"
+    );
+
+    let result_id = format!("promoted-{candidate_id}");
+    let refused = run_aub(
+        &state,
+        &[
+            "calibrate",
+            "activate",
+            &result_id,
+            "--training",
+            &training,
+            "--validation",
+            &validation,
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&refused.stderr).into_owned();
+    assert_ne!(refused.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains(&held_out.to_string()) && stderr.contains("10000"),
+        "the refusal names the residual and the bound: {stderr}"
+    );
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT COUNT(*) FROM calibration_multivariate_lifecycle"
+        ),
+        0
     );
 }
 
@@ -1102,6 +1537,159 @@ fn usage_of_another_account_in_the_run_window_never_enters_the_fit() {
         contaminated_json["excluded_samples"],
         clean_json["excluded_samples"]
     );
+}
+
+/// The single-kind run's third block spends at this instant; the decoy and
+/// the two held-out readings are placed around it. A decoy in the first or the
+/// last block would shift one end of the series, which the robust fit sets
+/// aside as a single outlier and so would not detect a priced decoy; in the
+/// middle it splits the series in two and moves the slope.
+const SINGLE_KIND_DECOY_BLOCK_AT: i64 = 1_180 * SECOND;
+
+/// Two readings of a third account's window, one before and one after the
+/// single-kind run's third block, moved by exactly that block's credits at the
+/// seeded coefficient: the held-out residual is zero on the run's own spend.
+/// A decoy session spending between them would push the predicted movement far
+/// past the second reading if its credits were priced.
+fn seed_holdout_readings(state: &StateDir) {
+    let conn = open_test_ledger(state);
+    let holdout = meter_chain_for(&conn, "holdout");
+    reading(
+        &conn,
+        &holdout,
+        SINGLE_KIND_DECOY_BLOCK_AT - 7 * SECOND,
+        BASELINE_PPM,
+    );
+    reading(
+        &conn,
+        &holdout,
+        SINGLE_KIND_DECOY_BLOCK_AT + 23 * SECOND,
+        BASELINE_PPM + PPM_PER_BLOCK,
+    );
+}
+
+/// A session on another account spending 3,000,000 output tokens, the kind the
+/// premise names, inside the single-kind run's third block.
+fn seed_decoy_session(state: &StateDir) {
+    let conn = open_test_ledger(state);
+    attribute_session(&conn, "decoy-session", "someone-else", 900 * SECOND);
+    usage_event(
+        &conn,
+        "decoy-session",
+        "decoy-turn",
+        SINGLE_KIND_DECOY_BLOCK_AT + 10 * SECOND,
+        &[(TokenKind::Output, 3_000_000)],
+    );
+}
+
+/// The evidence ids of `account`'s readings, comma-joined in time order.
+fn evidence_of_account(conn: &Connection, account: &str) -> String {
+    let mut stmt = conn
+        .prepare(
+            "SELECT re.content_hash
+             FROM meter_observation mo
+             JOIN meter_response_evidence re ON re.id = mo.evidence_id
+             JOIN account a ON a.id = mo.account_id
+             WHERE a.logical_name = ?1
+             ORDER BY mo.received_at ASC, mo.id ASC",
+        )
+        .unwrap();
+    let rows = stmt
+        .query_map([account], |row| row.get::<_, String>(0))
+        .unwrap();
+    rows.map(Result::unwrap).collect::<Vec<_>>().join(",")
+}
+
+fn single_kind_fit_json(state: &StateDir) -> serde_json::Value {
+    let fit = run_aub(
+        state,
+        &[
+            "calibrate",
+            "fit",
+            "--experiment",
+            SINGLE_KIND_EXPERIMENT,
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(
+        fit.status.code(),
+        Some(0),
+        "fit: {}",
+        String::from_utf8_lossy(&fit.stderr)
+    );
+    serde_json::from_str(String::from_utf8_lossy(&fit.stdout).trim()).unwrap()
+}
+
+/// Promotes the fitted single-kind candidate against the holdout readings.
+fn promote_single_kind_json(state: &StateDir, fit_json: &serde_json::Value) -> serde_json::Value {
+    let conn = open_test_ledger(state);
+    let training = evidence_of_account(&conn, ACCOUNT);
+    let validation = evidence_of_account(&conn, "holdout");
+    drop(conn);
+    let candidate_id = fit_json["candidate_id"].as_str().unwrap().to_string();
+    let promote = run_aub(
+        state,
+        &[
+            "calibrate",
+            "promote",
+            &candidate_id,
+            "--training",
+            &training,
+            "--validation",
+            &validation,
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(
+        promote.status.code(),
+        Some(0),
+        "promote: {}",
+        String::from_utf8_lossy(&promote.stderr)
+    );
+    serde_json::from_slice(&promote.stdout).unwrap()
+}
+
+/// A session on another account spending 3,000,000 output tokens inside a
+/// one-kind run is not the run's spend. The univariate coefficient fitted with
+/// it present is the one fitted without it, to the micro, and promotion
+/// reproduces that coefficient and judges it on the same held-out residual.
+#[test]
+fn a_decoy_account_never_enters_the_single_kind_fit_or_its_promotion() {
+    let clean = StateDir::new();
+    seed_single_kind_burst(&clean, true, true);
+    seed_holdout_readings(&clean);
+    let clean_fit = single_kind_fit_json(&clean);
+
+    let contaminated = StateDir::new();
+    seed_single_kind_burst(&contaminated, true, true);
+    seed_holdout_readings(&contaminated);
+    seed_decoy_session(&contaminated);
+    let fit = single_kind_fit_json(&contaminated);
+
+    assert_eq!(
+        fit["fitted_micros_per_point"], SEEDED_MICROS_PER_POINT,
+        "the decoy moved the fitted coefficient"
+    );
+    assert_eq!(
+        fit["fitted_micros_per_point"],
+        clean_fit["fitted_micros_per_point"]
+    );
+    assert_eq!(fit["excluded_samples"], clean_fit["excluded_samples"]);
+
+    let clean_promote = promote_single_kind_json(&clean, &clean_fit);
+    let promote = promote_single_kind_json(&contaminated, &fit);
+    assert_eq!(promote["fitted"], clean_promote["fitted"]);
+    assert_eq!(
+        promote["held_out_residual"]["value"], "0",
+        "the held-out readings moved by the run's own block alone"
+    );
+    assert_eq!(
+        promote["held_out_residual"], clean_promote["held_out_residual"],
+        "the decoy reached the promotion's validation series"
+    );
+    assert_eq!(promote["validation_observations"], 2);
 }
 
 /// The settled value of the newest reading in the ledger.
@@ -1330,4 +1918,53 @@ fn round_floats(value: &mut serde_json::Value) {
         serde_json::Value::Object(fields) => fields.values_mut().for_each(round_floats),
         _ => {}
     }
+}
+
+/// The joint fit reports the run's contamination verdict like the univariate
+/// one (`aub-lhfh`): priced under a cost model, the burst is clean, and the
+/// same burst with the meter moving 50,000 ppm past the settlement grace is
+/// contaminated by extended settlement drift, with its candidate recorded.
+#[test]
+fn the_joint_fit_reports_settlement_drift_past_the_grace() {
+    let fixture = parse_fixture(INDEPENDENT_ARMS);
+    let seed = |state: &StateDir, late_ppm: i64| {
+        let ended_at = seed_burst_ending(
+            state,
+            &fixture,
+            TokenKind::ALL.to_vec(),
+            RunEnd::AfterLastSettle,
+        );
+        let mut conn = open_test_ledger(state);
+        seed_initial_cost_model(&mut conn, UtcTimestamp::from_unix_nanos(500 * SECOND)).unwrap();
+        let chain = meter_chain(&conn);
+        let settled_ppm = newest_reading_ppm(&conn);
+        let past_grace = ended_at + 3_600 * SECOND;
+        reading(&conn, &chain, past_grace + 100 * SECOND, settled_ppm);
+        reading(
+            &conn,
+            &chain,
+            past_grace + 200 * SECOND,
+            settled_ppm + late_ppm,
+        );
+    };
+
+    let clean = StateDir::new();
+    seed(&clean, 0);
+    let clean_json = fit_json(&clean);
+    assert_eq!(
+        clean_json["contamination"]["verdict"], "clean",
+        "{clean_json}"
+    );
+
+    let late = StateDir::new();
+    seed(&late, 50_000);
+    let json = fit_json(&late);
+    assert_eq!(json["fit_kind"], "multivariate");
+    assert_eq!(json["contamination"]["verdict"], "contaminated", "{json}");
+    assert_eq!(
+        json["contamination"]["findings"][0]["signal"],
+        "extended_settlement_drift"
+    );
+    assert_eq!(json["contamination"]["refuses_activation"], true);
+    assert_same_fit(&json, &clean_json, "the meter moved past the grace");
 }

@@ -252,6 +252,45 @@ assert_stdout_contains() {
     fi
 }
 
+# assert_stdout_matches STEP ERE: some line of the step's stdout matches the
+# extended regular expression ERE. For column-aligned text, where a fixed
+# substring either pins the padding or shrinks to a fragment any number contains.
+assert_stdout_matches() {
+    local step="$1" pattern="$2"
+    if grep -qE -- "$pattern" "$(step_dir "$step")/stdout.bin"; then
+        record_assertion "assert_stdout_matches step $step" "matches:$pattern" "matches:$pattern" "pass"
+    else
+        record_assertion "assert_stdout_matches step $step" "matches:$pattern" "absent" "fail"
+        CASE_FAILED=1
+    fi
+}
+
+# assert_row_detail_contains STEP ROW_ERE TEXT: the detail lines indented under
+# the first boxed table row matching ROW_ERE, rails stripped and joined by one
+# space, contain TEXT. A detail line names no group key, so its position under
+# the row is what attributes it, and a wrapped detail still reads as one line.
+assert_row_detail_contains() {
+    local step="$1" row="$2" text="$3" details
+    details="$(awk -v row="$row" '
+        found && /^│    / {
+            line = $0
+            sub(/^│ +/, "", line)
+            sub(/ +│$/, "", line)
+            joined = joined (joined == "" ? "" : " ") line
+            next
+        }
+        found { exit }
+        $0 ~ row { found = 1 }
+        END { print joined }
+    ' "$(step_dir "$step")/stdout.bin")"
+    if [[ "$details" == *"$text"* ]]; then
+        record_assertion "assert_row_detail_contains step $step" "under:$row:$text" "under:$row:$text" "pass"
+    else
+        record_assertion "assert_row_detail_contains step $step" "under:$row:$text" "details:$details" "fail"
+        CASE_FAILED=1
+    fi
+}
+
 # assert_stderr_contains STEP TEXT: the step's stderr contains TEXT.
 assert_stderr_contains() {
     local step="$1" text="$2"
@@ -712,7 +751,12 @@ check_consistency() {
         case "$command" in
             ''|\#*) continue ;;
         esac
-        if ! grep -qF -- "$command" "$CASES_DIR"/*.sh 2>/dev/null; then
+        # Anchored coverage: a command counts as covered only when a case
+        # file invokes "$AUB_BIN", optionally followed by -v flags, then
+        # the command as a whole word. A bare substring test once counted
+        # prose, flag values and subcommand arguments as cases.
+        anchored_re='"\$AUB_BIN"([[:space:]]+-v)*[[:space:]]+'"${command}"'([[:space:]]|$)'
+        if ! grep -qE -- "$anchored_re" "$CASES_DIR"/*.sh 2>/dev/null; then
             echo "consistency: no end-to-end case for command '$command'" >&2
             missing=1
         fi
@@ -928,7 +972,8 @@ FAKE
 }
 
 # self_test_consistency: a command covered by a case passes; the same surface
-# with an uncovered command added fails, naming it.
+# with an uncovered command added fails, naming it; a file that only mentions
+# the command in prose fails, naming it; a flagged invocation passes.
 self_test_consistency() {
     local tmp cases surface
     tmp="$(mktemp -d)"
@@ -937,7 +982,9 @@ self_test_consistency() {
     cat >"$cases/001-x.sh" <<'CASE'
 CASE_ID="001-x"
 # exercises: status
-case_steps() { :; }
+case_steps() {
+    step "x" "$AUB_BIN" status
+}
 case_assertions() { :; }
 CASE
     surface="$tmp/surface.txt"
@@ -956,25 +1003,67 @@ CASE
         return 1
     fi
 
+    local prose="$tmp/prose" out
+    mkdir -p "$prose"
+    cat >"$prose/001-prose.sh" <<'CASE'
+CASE_ID="001-prose"
+# the status command renders the projection; this case only talks about it
+case_steps() { step "status is discussed"; }
+case_assertions() { :; }
+CASE
+    printf 'status\n' >"$surface"
+    if out="$(CASES_DIR="$prose" SURFACE_FILE="$surface" check_consistency 2>&1)"; then
+        echo "self-test: prose-only status mention was accepted as coverage" >&2
+        rm -rf "$tmp"
+        return 1
+    fi
+    case "$out" in
+        *"no end-to-end case for command 'status'"*) : ;;
+        *) echo "self-test: the prose-only failure did not name status: $out" >&2
+           rm -rf "$tmp"
+           return 1 ;;
+    esac
+
+    local flagged="$tmp/flagged"
+    mkdir -p "$flagged"
+    cat >"$flagged/001-flagged.sh" <<'CASE'
+CASE_ID="001-flagged"
+case_steps() {
+    step "verbose status" "$AUB_BIN" -v status
+}
+case_assertions() { :; }
+CASE
+    printf 'status\n' >"$surface"
+    if ! (CASES_DIR="$flagged" SURFACE_FILE="$surface" check_consistency >/dev/null 2>&1); then
+        echo "self-test: consistency check failed a flagged invocation" >&2
+        rm -rf "$tmp"
+        return 1
+    fi
+
     rm -rf "$tmp"
     echo "self-test: consistency check ok"
 }
 
 # self_test_duplicate_case: --check-consistency refuses a cases directory in which
 # two files share a leading number or resolve to the same case id, and accepts one
-# where every case is uniquely named. The scratch directories are off any main
-# ref, so the grandfather set is empty and every collision is treated as new.
+# where every case is uniquely named. The number rule runs only where a main ref
+# resolves, and a pull-request checkout has none (aub-lx66), so these checks run
+# against a planted repository whose main holds one empty commit: the grandfather
+# set is empty and every collision is treated as new, whatever this checkout holds.
 self_test_duplicate_case() {
-    local tmp cases surface out
+    local tmp cases surface out planted
     tmp="$(mktemp -d)"
     surface="$tmp/surface.txt"
     : >"$surface"
+    planted="$tmp/planted"
+    git init -q -b main "$planted"
+    git -C "$planted" -c user.email=t@example.test -c user.name=t commit -q --allow-empty -m "empty main"
 
     cases="$tmp/numbered"
     mkdir -p "$cases"
     printf '# case\ncase_steps() { :; }\n' >"$cases/033-a.sh"
     printf '# case\ncase_steps() { :; }\n' >"$cases/033-b.sh"
-    if out="$(CASES_DIR="$cases" SURFACE_FILE="$surface" check_consistency 2>&1)"; then
+    if out="$(REPO_ROOT="$planted" CASES_DIR="$cases" SURFACE_FILE="$surface" check_consistency 2>&1)"; then
         echo "self-test: a duplicate case number was accepted" >&2
         rm -rf "$tmp"
         return 1
@@ -990,7 +1079,7 @@ self_test_duplicate_case() {
     mkdir -p "$cases"
     printf 'CASE_ID=same\ncase_steps() { :; }\n' >"$cases/aub-x-one.sh"
     printf 'CASE_ID=same\ncase_steps() { :; }\n' >"$cases/aub-x-two.sh"
-    if out="$(CASES_DIR="$cases" SURFACE_FILE="$surface" check_consistency 2>&1)"; then
+    if out="$(REPO_ROOT="$planted" CASES_DIR="$cases" SURFACE_FILE="$surface" check_consistency 2>&1)"; then
         echo "self-test: a duplicate CASE_ID was accepted" >&2
         rm -rf "$tmp"
         return 1
@@ -1007,7 +1096,7 @@ self_test_duplicate_case() {
     printf 'CASE_ID=aub-x-alpha\ncase_steps() { :; }\n' >"$cases/aub-x-alpha.sh"
     printf '# case\ncase_steps() { :; }\n' >"$cases/041-beta.sh"
     printf '# case\ncase_steps() { :; }\n' >"$cases/042-gamma.sh"
-    if ! (CASES_DIR="$cases" SURFACE_FILE="$surface" check_consistency >/dev/null 2>&1); then
+    if ! (REPO_ROOT="$planted" CASES_DIR="$cases" SURFACE_FILE="$surface" check_consistency >/dev/null 2>&1); then
         echo "self-test: a uniquely named cases directory was rejected" >&2
         rm -rf "$tmp"
         return 1
@@ -1044,6 +1133,55 @@ self_test_duplicate_case() {
 
     rm -rf "$tmp"
     echo "self-test: duplicate case detection ok"
+}
+
+# self_test_no_main_ref: on a checkout with no main ref, as on a depth-one
+# pull_request checkout, check_consistency names the missing ref and skips
+# the case-number rule with a visible line instead of failing, while the
+# case-id rule still runs. A refless scratch repository stands in for the
+# checkout, so this holds whatever refs the real checkout has (aub-o1oc).
+self_test_no_main_ref() {
+    local tmp cases surface out refless
+    tmp="$(mktemp -d)"
+    surface="$tmp/surface.txt"
+    : >"$surface"
+    refless="$tmp/refless"
+    git init -q "$refless"
+
+    cases="$tmp/numbered"
+    mkdir -p "$cases"
+    printf '# case\ncase_steps() { :; }\n' >"$cases/033-a.sh"
+    printf '# case\ncase_steps() { :; }\n' >"$cases/033-b.sh"
+    if ! out="$(REPO_ROOT="$refless" CASES_DIR="$cases" SURFACE_FILE="$surface" check_consistency 2>&1)"; then
+        echo "self-test: the case-number rule failed without a main ref instead of skipping: $out" >&2
+        rm -rf "$tmp"
+        return 1
+    fi
+    case "$out" in
+        *"no main ref"*) : ;;
+        *) echo "self-test: the skip did not name the missing main ref: $out" >&2
+           rm -rf "$tmp"
+           return 1 ;;
+    esac
+
+    cases="$tmp/idclash"
+    mkdir -p "$cases"
+    printf 'CASE_ID=same\ncase_steps() { :; }\n' >"$cases/aub-x-one.sh"
+    printf 'CASE_ID=same\ncase_steps() { :; }\n' >"$cases/aub-x-two.sh"
+    if out="$(REPO_ROOT="$refless" CASES_DIR="$cases" SURFACE_FILE="$surface" check_consistency 2>&1)"; then
+        echo "self-test: a duplicate CASE_ID was accepted without a main ref" >&2
+        rm -rf "$tmp"
+        return 1
+    fi
+    case "$out" in
+        *aub-x-one.sh*aub-x-two.sh*|*aub-x-two.sh*aub-x-one.sh*) : ;;
+        *) echo "self-test: the duplicate-CASE_ID message did not name both files: $out" >&2
+           rm -rf "$tmp"
+           return 1 ;;
+    esac
+
+    rm -rf "$tmp"
+    echo "self-test: no-main-ref skip ok"
 }
 
 # self_test_summary_parseback: summary.json, timeline.txt and manifest.json all
@@ -1357,6 +1495,7 @@ self_test() {
     self_test_golden || overall=1
     self_test_consistency || overall=1
     self_test_duplicate_case || overall=1
+    self_test_no_main_ref || overall=1
     self_test_summary_parseback || overall=1
     self_test_timeout_and_signal || overall=1
     self_test_self_sufficient_build || overall=1

@@ -7,6 +7,8 @@
 //! model and hands it to the presentation entry point, never formatting a
 //! quantity itself.
 
+mod support;
+
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io;
@@ -14,6 +16,10 @@ use std::io::Read as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+use crate::cli::support::{
+    next_arg, open_ledger, open_ledger_with_config, parse_date, reject_positionals,
+    resolve_backup_config, resolve_config_file_path,
+};
 use crate::config::EnvSource;
 use crate::domain::time::{
     Clock, ClockSkewEnvelope, MonotonicDuration, RealClock, UtcDate, UtcTimestamp,
@@ -27,14 +33,14 @@ use crate::presentation::boxed::{
 };
 use crate::presentation::json::{
     calibrate_activate_json, calibrate_compare_json, calibrate_history_json,
-    calibrate_promote_json, calibrate_show_json, coverage_json, now_json_with_explain,
-    spend_json_with_explain, status_json_with_explain,
+    calibrate_promote_json, calibrate_show_json, coverage_json, spend_json_with_explain,
+    status_json_with_explain,
 };
 use crate::presentation::render::{
     render_calibrate_activate_report, render_calibrate_compare_report,
     render_calibrate_history_report, render_calibrate_promote_report, render_calibrate_show_report,
-    render_coverage_report, render_coverage_threshold_message, render_now_report_with_explain,
-    render_spend_report_with_explain, render_status_report_with_explain,
+    render_coverage_report, render_coverage_threshold_message,
+    render_spend_report_with_explain_and_style, render_status_report_with_explain,
 };
 use crate::report::ReportEnvelope;
 use crate::report::coverage::{CoverageFloors, CoverageSelector, assemble as assemble_coverage};
@@ -47,7 +53,7 @@ use crate::report::{
     CalibrateActivateReport, CalibrateCompareReport, CalibrateCostModelCoverage,
     CalibrateCostModelKindCoverage, CalibrateHistoryEntry, CalibrateHistoryReport,
     CalibrateLifecycleEventView, CalibrateShowEntry, CalibrateShowReport, LedgerGeneration,
-    MeterAccount, NowReport, ReportMetadata, SpendFilter, SpendGrouping, StatusReport,
+    MeterAccount, ReportMetadata, SpendFilter, SpendGrouping, StatusReport,
 };
 use crate::store::export::ExportKey;
 
@@ -486,12 +492,8 @@ impl Command {
                 format: FlagSupport::Accepted,
                 explain: FlagSupport::Accepted,
                 account: FlagSupport::Accepted,
-                model: FlagSupport::Rejected {
-                    reason: "now reports every window; only status takes a --model selector",
-                },
-                no_color: FlagSupport::Rejected {
-                    reason: "now prints no color",
-                },
+                model: FlagSupport::Accepted,
+                no_color: FlagSupport::Accepted,
                 verbosity: FlagSupport::Accepted,
             },
             Command::ClearDiagnostics => FlagPolicy {
@@ -716,9 +718,7 @@ impl Command {
             Command::Sample => Some(
                 "observe provider endpoints for due or selected accounts, recording session markers and evidence",
             ),
-            Command::Now => Some(
-                "force a persisted sampling attempt for the selected accounts and render the resulting state",
-            ),
+            Command::Now => Some("deprecated alias for status --refresh"),
             Command::ClearDiagnostics => Some("clear retained diagnostic provider bodies"),
             Command::Drill => Some(
                 "damage a scratch state directory and prove the documented recovery procedure, or run it against a real archive",
@@ -777,7 +777,7 @@ impl Command {
             Command::Sample => Some(
                 "are configured accounts due for meter sampling, and what did the endpoints observe?",
             ),
-            Command::Now => Some("how much quota does each configured account have right now?"),
+            Command::Now => Some("what does the deprecated status --refresh alias report?"),
             Command::ClearDiagnostics => Some("how many retained diagnostic bodies were cleared?"),
             Command::Drill => Some(
                 "does the documented recovery procedure actually recover a damaged state directory, and is that still true today?",
@@ -839,24 +839,69 @@ impl Command {
 
     /// The command's own options line for the per-command help block, where it
     /// has one.
+    /// Lines appended to the per-command help only. They carry the rules a
+    /// caller cannot infer from the flag list, and they stay out of the
+    /// top-level listing, which is one line per command by construction.
+    pub fn notes(self) -> &'static [&'static str] {
+        match self {
+            Command::Import => &[
+                "legacy-meter imports only what native sampling does not already cover: per account, readings at or after the earliest native meter attempt are skipped and reported as superseded_by_native.",
+                "legacy-meter session and account markers are exempt from that cutoff and import for the whole source, because native sampling produces no such marker.",
+                "legacy-meter quarantines a reading whose account no [[accounts]] entry names, with the reason unconfigured_account, and creates no account row for it.",
+                "seed-archive applies the same cutoff, per target account: a reading at or after that account's earliest native meter attempt is skipped and reported as superseded_by_native, and an account the sampler has never reached imports in full.",
+                "seed-archive reads every vendor of a source line, and --vendor-account VENDOR=ACCOUNT says which configured account that vendor's readings belong to. A vendor with no mapping is discarded and reported as discarded_unmapped_vendor, so no account is invented from a capture label.",
+                "seed-archive records a codex reading from 2026-08-31 onward as an operator assertion about the account rather than a measurement of it, in the evidence classification and in the marker's evidence rank.",
+            ],
+            Command::Status
+            | Command::Spend
+            | Command::Config
+            | Command::Export
+            | Command::LoggingFixture
+            | Command::StateCheck
+            | Command::ExitClass
+            | Command::AttemptCrashHook
+            | Command::ProjectionCrashHook
+            | Command::CostModel
+            | Command::RateCard
+            | Command::Backup
+            | Command::Ingest
+            | Command::Rebuild
+            | Command::Doctor
+            | Command::Coverage
+            | Command::Sample
+            | Command::Now
+            | Command::ClearDiagnostics
+            | Command::Drill
+            | Command::Task
+            | Command::Compare
+            | Command::CalibrationFixture
+            | Command::CanRun
+            | Command::Calibrate
+            | Command::Account
+            | Command::Statusline => &[],
+        }
+    }
+
     pub fn options_help(self) -> Option<&'static str> {
         match self {
             Command::Spend => Some(
                 "--today (default) | --yesterday | --since YYYY-MM-DD | --until YYYY-MM-DD | --days N | --group-by day|session|project|repository|harness|model|task|account (repeatable) | filters (repeatable, OR-ed): --harness --account --project --repo --task --model --session NAME | --credits | --window-equivalent WINDOW (implies --credits) | --refresh auto|never|force | --value api-list",
             ),
             Command::Config => Some("--set key=value (repeatable), --config-file PATH"),
-            Command::Backup => {
-                Some("[DESTINATION] | verify DESTINATION | restore ARCHIVE DEST [--surviving DIR]")
-            }
+            Command::Backup => Some(
+                "[--scheduled] [DESTINATION] | verify DESTINATION | restore ARCHIVE DEST [--surviving DIR]",
+            ),
             Command::Ingest => Some("transcripts [--source NAME] [--changed-only]"),
             Command::Rebuild => Some("transcripts | attribution"),
-            Command::Export => Some("--key session-id|run-id (required), --include-logical-ids"),
+            Command::Export => Some(
+                "--key session-id|run-id (required), --include-logical-ids | transcript ID [-o [PATH] | -p | -c] [--latest] [--include-tools] [--include-thinking] [--harness NAME]",
+            ),
             Command::Doctor => Some("--fix | --transcript-format-drift"),
             Command::Coverage => {
                 Some("--since DURATION (default 24h), --severe; --account is shared")
             }
             Command::Import => Some(
-                "legacy-meter --source PATH --backup VERIFIED_ARCHIVE | seed-archive --source PATH --backup VERIFIED_ARCHIVE | legacy-calibration --source PATH --backup VERIFIED_ARCHIVE",
+                "legacy-meter --source PATH --backup VERIFIED_ARCHIVE | seed-archive --source PATH --backup VERIFIED_ARCHIVE [--vendor-account VENDOR=ACCOUNT (repeatable)] | legacy-calibration --source PATH --backup VERIFIED_ARCHIVE",
             ),
             Command::Sample => Some(
                 "--due | --account NAME | --if-due | --session-id SESSION | --run-id RUN | --require-success",
@@ -872,14 +917,16 @@ impl Command {
                 "record OBSERVATION_ID WINDOW --surface NAME --surface-percent N [--granularity-percent N] [--read-at RFC3339] [--detail TEXT] | uncompared OBSERVATION_ID",
             ),
             Command::Calibrate => Some(
-                "begin --account NAME [--plan-tier TIER] --window KEY --cost-model ID [--expect-kinds K,...] [--experiment ID] --assert-exclusive | status [--experiment ID] | end [--experiment ID] | fit [--experiment ID] | passive [--account NAME] [--window KEY] | show | history | compare CANDIDATE ACTIVE | promote CANDIDATE --training E,... --validation E,... [--policy-version V] | activate ID [--actor NAME] [--training E,...] [--validation E,...] [--policy-version V] [--max-residual-micros N] [--max-condition-micros N]",
+                "begin --account NAME [--plan-tier TIER] --window KEY [--cost-model ID] [--expect-kinds K,...] [--experiment ID] --assert-exclusive | status [--experiment ID] | end [--experiment ID] | fit [--experiment ID] | passive [--account NAME] [--window KEY] | show | history | compare CANDIDATE ACTIVE | promote CANDIDATE --training E,... --validation E,... [--policy-version V] | activate ID [--actor NAME] [--training E,...] [--validation E,...] [--policy-version V] [--max-residual-micros N] [--max-residual-ppm N] [--max-condition-micros N]",
             ),
             Command::Now => Some("[--session-id SESSION]"),
-            Command::Status => Some("--refresh"),
+            Command::Status => Some("--refresh | --session-id SESSION"),
             Command::CanRun => {
-                Some("--task-kind TYPE --account NAME --task-model MODEL [--cached]")
+                Some("[BEAD-ID | --task-kind TYPE] --account NAME --task-model MODEL [--cached]")
             }
-            Command::Account => Some("list | rename PROVIDER OLD NEW"),
+            Command::Account => {
+                Some("list | rename PROVIDER OLD NEW | accept-identity PROVIDER NAME CHANGE_ID")
+            }
             Command::CostModel => Some("list | activate MODEL-ID"),
             Command::Statusline => None,
             Command::LoggingFixture
@@ -936,6 +983,9 @@ pub enum Request {
     Version,
     /// `--help` or `-h`: print the command list.
     Help,
+    /// `aub <command> --help`, `-h` anywhere after the command name, or `aub help
+    /// <command>`: print that command's usage without running it.
+    CommandHelp(Command),
     /// A command to run.
     Run(Invocation),
 }
@@ -962,6 +1012,7 @@ pub fn parse_invocation<I: IntoIterator<Item = OsString>>(args: I) -> Result<Req
     match name {
         "--help" | "-h" => return Ok(Request::Help),
         "--version" | "-V" => return Ok(Request::Version),
+        "help" => return parse_help_request(args),
         _ => {}
     }
     let command = Command::from_name(name).ok_or_else(|| {
@@ -969,6 +1020,16 @@ pub fn parse_invocation<I: IntoIterator<Item = OsString>>(args: I) -> Result<Req
             "unknown argument: {name}; run aub --help to list commands"
         ))
     })?;
+    // Checked before any argument reaches the command, so a help flag can never
+    // be taken as a value; `aub backup --help` once wrote an archive into a
+    // directory named `--help`.
+    let args: Vec<OsString> = args.collect();
+    if args
+        .iter()
+        .any(|arg| matches!(arg.to_str(), Some("--help" | "-h")))
+    {
+        return Ok(Request::CommandHelp(command));
+    }
 
     let mut format = OutputFormat::Text;
     let mut explain = ExplainMode::Off;
@@ -976,7 +1037,7 @@ pub fn parse_invocation<I: IntoIterator<Item = OsString>>(args: I) -> Result<Req
     let mut model = None;
     let mut no_color = false;
     let mut rest = Vec::new();
-    let mut args = args.peekable();
+    let mut args = args.into_iter().peekable();
     while let Some(arg) = args.next() {
         let arg = arg
             .to_str()
@@ -1051,6 +1112,29 @@ pub fn parse_invocation<I: IntoIterator<Item = OsString>>(args: I) -> Result<Req
         no_color,
         rest,
     }))
+}
+
+/// `aub help` alone is the top-level help; `aub help <command>` is that
+/// command's help.
+fn parse_help_request(mut args: impl Iterator<Item = OsString>) -> Result<Request, Error> {
+    let Some(target) = args.next() else {
+        return Ok(Request::Help);
+    };
+    let name = target
+        .to_str()
+        .ok_or_else(|| Error::Usage("argument is not valid UTF-8".into()))?;
+    let command = Command::from_name(name).ok_or_else(|| {
+        Error::Usage(format!(
+            "unknown command: {name}; run aub --help to list commands"
+        ))
+    })?;
+    if let Some(extra) = args.next() {
+        return Err(Error::Usage(format!(
+            "help takes one command, got an extra argument: {}",
+            extra.to_string_lossy()
+        )));
+    }
+    Ok(Request::CommandHelp(command))
 }
 
 fn parse_explain(command: Command, value: Option<&str>) -> Result<ExplainMode, Error> {
@@ -1150,6 +1234,32 @@ pub fn help_text() -> String {
     lines.join("\n")
 }
 
+/// One command's help: the usage line `aub <command> <options>`, its one-line
+/// summary, then the same answers/refuses/format lines the top-level help
+/// carries for it.
+pub fn command_help_text(command: Command) -> String {
+    let usage = match command.options_help() {
+        Some(options) => format!("aub {} {options}", command.name()),
+        None => format!("aub {}", command.name()),
+    };
+    let mut lines = vec![usage];
+    if let Some(summary) = command.summary() {
+        lines.push(format!("  {summary}"));
+    }
+    if let Some(question) = command.question() {
+        lines.push(format!("  answers: {question}"));
+    }
+    let refused = command.refused_flags();
+    if !refused.is_empty() {
+        lines.push(format!("  refuses: {}", refused.join("; ")));
+    }
+    lines.push(format!("  format: {}", command.format_help()));
+    for note in command.notes() {
+        lines.push(format!("  note: {note}"));
+    }
+    lines.join("\n")
+}
+
 /// Parse the command surface and route it to bounded workflows.
 pub fn run<I: IntoIterator<Item = OsString>>(args: I) -> Result<(), Error> {
     let invocation = match parse_invocation(args)? {
@@ -1163,6 +1273,10 @@ pub fn run<I: IntoIterator<Item = OsString>>(args: I) -> Result<(), Error> {
         }
         Request::Help => {
             println!("{}", help_text());
+            return Ok(());
+        }
+        Request::CommandHelp(command) => {
+            println!("{}", command_help_text(command));
             return Ok(());
         }
         Request::Run(invocation) => invocation,
@@ -1451,6 +1565,8 @@ fn anthropic_statusline_source(
             .join(crate::statusline::RECORD_DIR_NAME)
             .join(format!("{}.jsonl", account.name)),
         fresh_window: config.sampling.default_interval,
+        // Decided per tick by `sample_command`, which holds the ledger.
+        endpoint_first: false,
     })
 }
 
@@ -1691,13 +1807,47 @@ pub(crate) fn sample_command(
             },
         )?;
 
+        let mut request = meter_request_for_account(acc, &config);
+        if request.anthropic_statusline.is_some() {
+            // A hint, not a gate: a ledger this lookup cannot read keeps the
+            // line as the source, and the sampler's own reads report the
+            // store failure under the exit class they own.
+            let newest_full =
+                crate::store::account::account_id_by_identity(&conn, &acc.provider, &acc.name)
+                    .and_then(|account_id| match account_id {
+                        Some(account_id) => {
+                            crate::store::projection_source::newest_full_observation_received_at(
+                                &conn, account_id,
+                            )
+                        }
+                        None => Ok(None),
+                    });
+            if let Ok(newest_full) = newest_full
+                && crate::meter::anthropic::full_reading_due(
+                    newest_full,
+                    clock.now(),
+                    config.freshness.meter,
+                )
+            {
+                if let Some(source) = request.anthropic_statusline.as_mut() {
+                    source.endpoint_first = true;
+                }
+                if invocation.verbosity > 0 {
+                    eprintln!(
+                        "sample: account={} endpoint first: newest full reading is at least one freshness horizon old",
+                        acc.name
+                    );
+                }
+            }
+        }
+
         batch_accounts.push(crate::meter::sampler::BatchAccount {
             name: crate::store::sampling_lease::AccountName::new(&acc.name),
             provider_key: acc.provider.clone(),
             adapter,
             credential: credential_handle,
             credential_context_id,
-            request: meter_request_for_account(acc, &config),
+            request,
             policy: resolved_policy,
             reset_edge_lead: config.sampling.reset_edge_lead,
             retry_after_cap: config.sampling.retry_after_cap,
@@ -1724,6 +1874,7 @@ pub(crate) fn sample_command(
         lease_ttl: crate::domain::time::MonotonicDuration::from_seconds(60),
         command_budget: config.sampling.command_budget,
         max_concurrent_requests: config.sampling.max_concurrent_requests,
+        state_dir: config.state.dir.clone(),
     };
 
     let run_result = orchestrator
@@ -2036,197 +2187,36 @@ fn name_busy_wait(error: Error, busy_timeout: crate::domain::time::MonotonicDura
     error
 }
 
-/// `aub now`: force a persisted sampling attempt for the selected accounts
-/// and render the resulting current state.
+/// `aub now` is kept as a deprecated spelling of `aub status --refresh`.
 pub(crate) fn now_command(
     clock: &impl Clock,
     level: Level,
     invocation: &Invocation,
 ) -> Result<(), Error> {
-    let timestamp = clock.now();
-    let run = RunId::new(timestamp);
-    let command = LogicalName::new("now");
-    let mut logger = DiagnosticLogger::new(io::stderr(), level, run.clone());
-    logger
-        .emit(
-            timestamp,
-            DiagnosticEvent::RunStarted,
-            &[("command", &command)],
-        )
-        .map_err(|error| Error::Internal(format!("write diagnostic: {error}")))?;
+    eprintln!("aub: 'now' is deprecated and will be removed; use 'aub status --refresh' instead");
+    let mut status_invocation = invocation.clone();
+    status_invocation.command = Command::Status;
+    status_invocation.rest.insert(0, "--refresh".to_string());
+    status(clock, level, &status_invocation)
+}
 
-    // `--session-id` names the session the live report evaluates for explicit
-    // marker-backed activity (aub-mgv.5). Absent, the report evaluates nothing
-    // and carries `ActiveActivityState::NoEvidence`: there is no substitute
-    // session to guess at from the currently selected account or profile.
-    let mut session_id: Option<String> = None;
-    let mut args = invocation.rest.iter();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--session-id" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| Error::Usage("--session-id requires a value".into()))?;
-                session_id = Some(val.clone());
-            }
-            other if other.starts_with("--session-id=") => {
-                let val = other.strip_prefix("--session-id=").unwrap();
-                if val.is_empty() {
-                    return Err(Error::Usage("--session-id requires a value".into()));
-                }
-                session_id = Some(val.to_string());
-            }
-            other => {
-                return Err(Error::Usage(format!(
-                    "unknown argument: {other}; run aub now --help for options"
-                )));
-            }
-        }
-    }
-
-    let env = crate::config::RealEnv;
-    let file_path = resolve_config_file_path(None, &env);
-    let file_contents = std::fs::read_to_string(&file_path).ok();
-    let (config, _provenance) = crate::config::resolve(
-        &crate::config::Overrides::new(),
-        &env,
-        file_contents.as_deref(),
-        &file_path,
-    )?;
-
-    if let Some(name) = &invocation.account
-        && !config.accounts.iter().any(|acc| acc.name == *name)
-    {
-        return Err(Error::Usage(format!(
-            "unknown account '{name}': now --account names a configured account"
-        )));
-    }
-
-    // State readiness check before any network request or attempt start.
-    crate::store::startup::ensure_state_dir_ready(
-        &config.state.dir,
-        &crate::store::startup::ProcMounts,
-    )?;
-
-    let db_path = config
-        .state
-        .dir
-        .join(crate::store::connection::LEDGER_DATABASE_FILE);
+/// Reads the named session's explicit marker and heartbeat evidence without
+/// taking a sampling attempt. The alias and the status refresh path both call
+/// the same status report after this read.
+fn session_activity_state(
+    state_dir: &Path,
+    session_id: &str,
+    report_instant: crate::domain::time::UtcTimestamp,
+    clock: &impl Clock,
+) -> Result<crate::report::ActiveActivityState, Error> {
+    crate::store::startup::ensure_state_dir_ready(state_dir, &crate::store::startup::ProcMounts)?;
+    let db_path = state_dir.join(crate::store::connection::LEDGER_DATABASE_FILE);
     let busy_policy = crate::store::connection::PragmaPolicy {
         busy_timeout: crate::domain::time::MonotonicDuration::from_millis(500),
     };
     let mut conn = crate::store::rate_card::open_ledger(&db_path, busy_policy.busy_timeout, clock)?;
-    crate::store::spool::drain_pending(&mut conn, &config.state.dir)?;
-    let repo = crate::store::repository::Repository::new(&db_path, busy_policy);
-
-    // Composed once, independent of which accounts get sampled below: activity
-    // evidence answers "who is spending right now," not "what did this
-    // invocation poll."
-    let activity = now_activity_state(&conn, session_id.as_deref(), timestamp)?;
-
-    let target_accounts: Vec<&crate::config::AccountConfig> = match &invocation.account {
-        Some(name) => config
-            .accounts
-            .iter()
-            .filter(|acc| acc.name == *name)
-            .collect(),
-        None => config.accounts.iter().collect(),
-    };
-
-    if target_accounts.is_empty() {
-        // No account to sample: there is nothing to fetch and nothing to
-        // record, so this is not an unrecorded-fetch path. The empty current
-        // state is the whole answer.
-        let metadata = ReportMetadata::new(timestamp, timestamp, LedgerGeneration::new(0), None);
-        let report = NowReport::new(metadata, Vec::new(), Vec::new()).with_activity(activity);
-        emit_now_report(&report, run, timestamp, invocation);
-        return Ok(());
-    }
-
-    logger
-        .emit(
-            timestamp,
-            DiagnosticEvent::RequestAttempted,
-            &[("command", &command)],
-        )
-        .map_err(|error| Error::Internal(format!("write diagnostic: {error}")))?;
-
-    let batch_report = forced_sampling_batch(
-        &repo,
-        &config,
-        &target_accounts,
-        invocation.verbosity > 0,
-        clock,
-    )?;
-
-    // A disposition that failed to record the attempt or its terminal fact is a
-    // persistence failure, reported with the store class. The projection is not
-    // read and no reading is rendered: an unrecorded observation is never shown
-    // as though it were durable (correctness invariant 5).
-    sampling_disposition_error(&batch_report.accounts)?;
-
-    // Rendering reads the projection the batch just published and runs it
-    // through the same freshness function and report models `status` uses, so a
-    // `now` cannot disagree with a `status` taken a moment later.
-    let projection_path = crate::projection::projection_path_in(&config.state.dir);
-    let (accounts, ledger_generation) =
-        match crate::projection::reader::read_projection(&projection_path) {
-            crate::projection::reader::ProjectionRead::Available(projection) => {
-                let accounts = projection_accounts(
-                    &config,
-                    &projection,
-                    invocation.account.as_deref(),
-                    invocation.model.as_deref(),
-                    clock,
-                );
-                logger
-                    .emit(
-                        timestamp,
-                        DiagnosticEvent::ProjectionRead,
-                        &[("state", &LogicalName::new("ok"))],
-                    )
-                    .map_err(|error| Error::Internal(format!("write diagnostic: {error}")))?;
-                let generation = LedgerGeneration::new(projection.ledger_generation.value());
-                (accounts, generation)
-            }
-            crate::projection::reader::ProjectionRead::Unavailable(unavailable) => {
-                // The batch reported no persistence failure, so the projection it
-                // published should be readable now. If it is not, the state
-                // directory is the fault: report it with the store class rather
-                // than render an empty answer as if nothing were configured.
-                return Err(Error::Store(format!(
-                    "sampled accounts but the published projection could not be read: {}",
-                    unavailable.reason()
-                )));
-            }
-        };
-
-    let metadata = ReportMetadata::new(timestamp, timestamp, ledger_generation, None);
-    let report = NowReport::new(metadata, accounts, Vec::new()).with_activity(activity);
-    emit_now_report(&report, run, timestamp, invocation);
-    logger
-        .emit(
-            timestamp,
-            DiagnosticEvent::ReportRendered,
-            &[("report_kind", &LogicalName::new("now"))],
-        )
-        .map_err(|error| Error::Internal(format!("write diagnostic: {error}")))?;
-    Ok(())
-}
-
-/// Composes `now`'s activity state for the named session, or
-/// [`crate::report::ActiveActivityState::NoEvidence`] when `--session-id` was not
-/// given: absent a named session there is nothing to evaluate, never a guess from
-/// the currently selected account.
-fn now_activity_state(
-    conn: &rusqlite::Connection,
-    session_id: Option<&str>,
-    report_instant: crate::domain::time::UtcTimestamp,
-) -> Result<crate::report::ActiveActivityState, Error> {
-    let Some(sess_str) = session_id else {
-        return Ok(crate::report::ActiveActivityState::NoEvidence);
-    };
-    let session_id = if let Some((src, nat)) = sess_str.split_once(':') {
+    crate::store::spool::drain_pending(&mut conn, state_dir)?;
+    let session_id = if let Some((src, nat)) = session_id.split_once(':') {
         crate::domain::ids::SessionId::new(
             crate::domain::ids::SourceNamespace::new(src),
             crate::domain::ids::NativeSessionId::new(nat),
@@ -2234,11 +2224,11 @@ fn now_activity_state(
     } else {
         crate::domain::ids::SessionId::new(
             crate::domain::ids::SourceNamespace::new("cli"),
-            crate::domain::ids::NativeSessionId::new(sess_str),
+            crate::domain::ids::NativeSessionId::new(session_id),
         )
     };
-    let markers = crate::store::session_account_marker::markers_for_session(conn, &session_id)?;
-    let heartbeat = crate::store::session_heartbeat::latest_heartbeat(conn, &session_id)?;
+    let markers = crate::store::session_account_marker::markers_for_session(&conn, &session_id)?;
+    let heartbeat = crate::store::session_heartbeat::latest_heartbeat(&conn, &session_id)?;
     Ok(crate::report::compose_active_activity(
         &markers,
         heartbeat.as_ref(),
@@ -2248,7 +2238,7 @@ fn now_activity_state(
 }
 
 /// Returns the store-class error for the first disposition that failed to record
-/// its attempt or terminal fact. Shared by `sample` and `now`: both treat a
+/// its attempt or terminal fact. Shared by `sample` and status refresh: both treat a
 /// persistence failure as fatal and neither renders a reading after one.
 ///
 /// A spooled-but-uncommitted result is deliberately a different class from a
@@ -2319,30 +2309,6 @@ fn record_sampling_failure_counts(
     crate::store::sampling_failure_counts::reconcile_sampling_failure_counts(
         state_dir, &failures, now,
     )
-}
-
-/// Writes the `now` report in the requested format. One freshness variant per
-/// account travels in either format because both read the same [`NowReport`].
-fn emit_now_report(
-    report: &NowReport,
-    run: RunId,
-    timestamp: crate::domain::time::UtcTimestamp,
-    invocation: &Invocation,
-) {
-    match invocation.format {
-        OutputFormat::Text => println!(
-            "{}",
-            render_now_report_with_explain(
-                report,
-                timestamp,
-                status_clock_skew_envelope(),
-                invocation.explain,
-            )
-        ),
-        OutputFormat::Json => {
-            println!("{}", now_json_with_explain(report, run, invocation.explain))
-        }
-    }
 }
 
 /// `aub doctor`: the check registry (`aub-n27.7`) by default, the deeper
@@ -2768,15 +2734,6 @@ fn coverage_command(
     }
 }
 
-fn reject_positionals(invocation: &Invocation) -> Result<(), Error> {
-    match invocation.rest.first() {
-        Some(extra) => Err(Error::Usage(format!(
-            "unknown argument: {extra}; run aub --help for command usage"
-        ))),
-        None => Ok(()),
-    }
-}
-
 /// `aub spend`: the window flags are read here, everything else is the assembly in
 /// `report::spend` and the rendering in `presentation`. An unreadable file makes the
 /// report incomplete: it is still printed, with the file named, and the exit class
@@ -2855,6 +2812,13 @@ fn spend(clock: &impl Clock, level: Level, invocation: &Invocation) -> Result<()
         None if options.credits => CreditReporting::NoActiveModel,
         None => CreditReporting::NotRequested,
     };
+    // Loaded whenever a window equivalent was asked for, not only when the
+    // fallback fires: whether a calibration exists is a per-group question, and
+    // a book read lazily inside the resolver would be read once per group.
+    let window_rate_cards = match options.window_equivalent {
+        Some(_) => crate::valuation::RateBook::new(crate::store::rate_card::history(&conn)?),
+        None => crate::valuation::RateBook::default(),
+    };
     let window_resolver =
         options
             .window_equivalent
@@ -2862,8 +2826,12 @@ fn spend(clock: &impl Clock, level: Level, invocation: &Invocation) -> Result<()
             .map(|window_key| SpendWindowResolver {
                 conn: &conn,
                 active_cost_model: active_cost_model.as_ref(),
+                rate_cards: &window_rate_cards,
                 window_key,
                 timestamp,
+                review_after: config.calibration.review_after,
+                health_refusal: std::cell::Cell::new(None),
+                cost_model_mismatch: std::cell::RefCell::new(None),
             });
     let mut report = assemble_spend(
         &conn,
@@ -2888,23 +2856,73 @@ fn spend(clock: &impl Clock, level: Level, invocation: &Invocation) -> Result<()
     match invocation.format {
         OutputFormat::Text => println!(
             "{}",
-            render_spend_report_with_explain(&report, invocation.explain)
+            render_spend_report_with_explain_and_style(
+                &report,
+                invocation.explain,
+                Style::detect(invocation.no_color),
+            )
         ),
         OutputFormat::Json => println!(
             "{}",
             spend_json_with_explain(&report, run, invocation.explain)
         ),
     }
+    let health_refusal = window_resolver
+        .as_ref()
+        .and_then(|resolver| resolver.health_refusal.get());
+    let cost_model_mismatch = window_resolver
+        .as_ref()
+        .and_then(|resolver| resolver.cost_model_mismatch.take());
     if let Some(failure) = refresh_failure {
         Err(Error::IngestIncomplete(failure))
-    } else if report.ingest.unreadable_files.is_empty() {
-        Ok(())
-    } else {
+    } else if !report.ingest.unreadable_files.is_empty() {
         Err(Error::IngestIncomplete(format!(
             "{} file(s) could not be read; the counts above exclude them",
             report.ingest.unreadable_files.len()
         )))
+    } else if let Some(health) = health_refusal {
+        Err(spend_not_current_calibration_error(
+            options.window_equivalent.as_deref().unwrap_or_default(),
+            health,
+        ))
+    } else if let Some((fitted, active)) = cost_model_mismatch {
+        Err(spend_cost_model_mismatch_error(
+            options.window_equivalent.as_deref().unwrap_or_default(),
+            &fitted,
+            &active,
+        ))
+    } else {
+        Ok(())
     }
+}
+
+/// The one exit class for a window equivalent withheld because the stored
+/// calibration is not current, whatever made it so: a passed review, a
+/// superseded cost model, a per-kind result past review (`aub-ov2f`).
+fn spend_not_current_calibration_error(
+    window_key: &str,
+    health: crate::calibration::health::CalibrationHealth,
+) -> Error {
+    Error::InsufficientEvidence(format!(
+        "window equivalent refused: the stored calibration for window {window_key} is {}, not current",
+        health.label()
+    ))
+}
+
+/// The exit for a window equivalent withheld because the stored calibration
+/// was fitted under a cost model other than the active one: the not-current
+/// class of [`spend_not_current_calibration_error`], since that calibration no
+/// longer prices what is in force either (`aub-fdh3`).
+fn spend_cost_model_mismatch_error(
+    window_key: &str,
+    fitted: &crate::domain::provenance::CostModelId,
+    active: &crate::domain::provenance::CostModelId,
+) -> Error {
+    Error::InsufficientEvidence(format!(
+        "window equivalent refused: the stored calibration for window {window_key} was fitted under cost model {}, not the active cost model {}",
+        fitted.as_str(),
+        active.as_str()
+    ))
 }
 
 /// Resolves the current calibration for each spend stratum. The lookup happens
@@ -2914,9 +2932,209 @@ fn spend(clock: &impl Clock, level: Level, invocation: &Invocation) -> Result<()
 struct SpendWindowResolver<'a> {
     conn: &'a rusqlite::Connection,
     active_cost_model: Option<&'a crate::store::cost_model::CostModel>,
+    /// Every rate card in the book, for the estimate fallback. Loaded once per
+    /// run rather than per group: the resolver is called once per spend group
+    /// and a query per group would read the same rows back repeatedly.
+    rate_cards: &'a crate::valuation::RateBook,
     window_key: &'a str,
     timestamp: UtcTimestamp,
+    /// The resolved `calibration.review_after`, which dates each stored
+    /// calibration's review instant from its fit time (`aub-8pjw`).
+    review_after: MonotonicDuration,
+    /// The health of a stored calibration that refused a group because it was
+    /// not current. A refusal is a per-group answer, so the resolver records it
+    /// here for the command to turn into a non-zero exit once the report is
+    /// rendered: a figure withheld for review must not look like a clean run.
+    health_refusal: std::cell::Cell<Option<crate::calibration::health::CalibrationHealth>>,
+    /// The fitted and the active cost model of a current calibration that
+    /// refused a group because the two differ, recorded for the same
+    /// not-current exit as `health_refusal` (`aub-fdh3`).
+    cost_model_mismatch: std::cell::RefCell<
+        Option<(
+            crate::domain::provenance::CostModelId,
+            crate::domain::provenance::CostModelId,
+        )>,
+    >,
 }
+
+impl SpendWindowResolver<'_> {
+    /// The health of one stored calibration against its own scope, computed
+    /// before the cost model is required.
+    ///
+    /// The precedence rule has to know whether a calibration is current in
+    /// order to decide whether an estimate may stand in for it, and it has to
+    /// know that even when no cost model is active: refusing for a missing cost
+    /// model first would make a `review_due` calibration indistinguishable from
+    /// no calibration, which is exactly the distinction this rule turns on.
+    /// Cost-model supersession is evaluated later, where the model is in hand.
+    fn calibration_health(
+        &self,
+        calibration: &crate::store::calibration::WindowCalibration,
+    ) -> Result<crate::calibration::health::CalibrationHealth, Error> {
+        stored_window_calibration_health(
+            self.conn,
+            calibration,
+            self.active_cost_model,
+            self.review_after,
+            self.timestamp,
+        )
+    }
+
+    /// The refusal for a stored calibration that is not current, recorded so
+    /// the command exits in the not-current class once the report is out.
+    fn refuse_for_health(
+        &self,
+        provider: &str,
+        health: crate::calibration::health::CalibrationHealth,
+    ) -> crate::report::WindowEquivalentDerivation {
+        self.health_refusal.set(Some(health));
+        window_refusal([crate::evidence::RequiredFact::new(format!(
+            "current calibration for provider {} and window {}: calibration health is {}",
+            provider,
+            self.window_key,
+            health.label()
+        ))])
+    }
+
+    /// The labelled fallback: window movement read straight off the
+    /// percent-of-window cards, with no calibration and no cost model in the
+    /// path (`aub-8vpc`).
+    ///
+    /// The interval is a point, and deliberately so: the card states one
+    /// figure and no uncertainty, so widening it here would invent a bound the
+    /// operator never wrote. What keeps the figure honest is the label, which
+    /// travels on the basis rather than in the interval.
+    fn estimate(
+        &self,
+        provider: &str,
+        priced_model: Option<&crate::report::PricedModelRef>,
+        usage: &crate::domain::tokens::UsageVector,
+    ) -> crate::report::WindowEquivalentDerivation {
+        let missing_calibration = || {
+            window_refusal([crate::evidence::RequiredFact::new(format!(
+                "active calibration for provider {} and window {}",
+                provider, self.window_key
+            ))])
+        };
+        let Some(window) = crate::domain::rate_card::QuotaWindowKind::parse(self.window_key) else {
+            return missing_calibration();
+        };
+        let Some(priced_model) = priced_model else {
+            return window_refusal([crate::evidence::RequiredFact::new(
+                "one priced model per group for a rate-card estimate",
+            )]);
+        };
+        let outcome = crate::valuation::value_usage_vector_in_window(
+            self.rate_cards,
+            &priced_model.vendor,
+            &priced_model.model,
+            window,
+            self.timestamp,
+            usage,
+        );
+        let (points, rate_card_ids) = match outcome {
+            crate::valuation::WindowValuationOutcome::Complete {
+                points,
+                rate_card_ids,
+            } => (points, rate_card_ids),
+            // No card of this basis priced anything, so nothing stood in for the
+            // calibration: the refusal is the one the operator would have seen
+            // before any estimate existed.
+            crate::valuation::WindowValuationOutcome::Incomplete {
+                rate_card_ids,
+                missing_rates,
+                ..
+            } if rate_card_ids.is_empty() => {
+                let _ = missing_rates;
+                return missing_calibration();
+            }
+            crate::valuation::WindowValuationOutcome::Incomplete { missing_rates, .. } => {
+                return window_refusal(missing_rates.iter().map(|missing| {
+                    crate::evidence::RequiredFact::new(format!(
+                        "percent-of-window rate card for {}/{}/{}",
+                        missing.vendor, missing.model, missing.token_class
+                    ))
+                }));
+            }
+            crate::valuation::WindowValuationOutcome::OutOfRange { token_class } => {
+                return window_refusal([crate::evidence::RequiredFact::new(format!(
+                    "window movement within the representable range for token class {token_class}"
+                ))]);
+            }
+        };
+        crate::report::WindowEquivalentDerivation::Available(crate::report::WindowEquivalentValue {
+            interval: crate::domain::interval::Interval::new(points, points)
+                .expect("a point interval is ordered"),
+            basis: crate::report::WindowEquivalentBasis::RateCardEstimate { rate_card_ids },
+            coverage: usage.coverage().clone(),
+            quality: crate::evidence::EvidenceQuality::Estimated {
+                methods: [crate::evidence::EstimatorId::new(RATE_CARD_ESTIMATE_METHOD)]
+                    .into_iter()
+                    .collect(),
+                uncertainty: None,
+            },
+            provenance: crate::evidence::Provenance::new([RATE_CARD_ESTIMATE_METHOD.to_string()]),
+        })
+    }
+}
+
+/// What `aub spend --window-equivalent` does with one window, decided from
+/// the health of its active calibration alone (`aub-8vpc`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpendWindowPrecedence {
+    /// A current calibration answers; any estimate card is inert.
+    Calibrated,
+    /// No calibration is recorded, so the labelled rate-card estimate answers,
+    /// or the calibration refusal does when no card exists either.
+    Estimate,
+    /// A calibration exists but is not current: refuse naming its health.
+    RefuseHealth(crate::calibration::health::CalibrationHealth),
+}
+
+fn spend_window_precedence(
+    health: Option<crate::calibration::health::CalibrationHealth>,
+) -> SpendWindowPrecedence {
+    match health {
+        None => SpendWindowPrecedence::Estimate,
+        Some(crate::calibration::health::CalibrationHealth::Current) => {
+            SpendWindowPrecedence::Calibrated
+        }
+        Some(other) => SpendWindowPrecedence::RefuseHealth(other),
+    }
+}
+
+#[cfg(test)]
+mod spend_window_precedence_tests {
+    use super::{SpendWindowPrecedence, spend_window_precedence};
+    use crate::calibration::health::CalibrationHealth;
+
+    /// The precedence table with its literal outcomes. `review_due` and
+    /// `suspect` are the rows that carry the rule: a stale measurement is
+    /// still evidence, so neither may fall through to the estimate.
+    #[test]
+    fn the_spend_precedence_table() {
+        assert_eq!(
+            spend_window_precedence(Some(CalibrationHealth::Current)),
+            SpendWindowPrecedence::Calibrated
+        );
+        assert_eq!(
+            spend_window_precedence(Some(CalibrationHealth::ReviewDue)),
+            SpendWindowPrecedence::RefuseHealth(CalibrationHealth::ReviewDue)
+        );
+        assert_eq!(
+            spend_window_precedence(Some(CalibrationHealth::Suspect)),
+            SpendWindowPrecedence::RefuseHealth(CalibrationHealth::Suspect)
+        );
+        assert_eq!(
+            spend_window_precedence(None),
+            SpendWindowPrecedence::Estimate
+        );
+    }
+}
+
+/// The estimator id every rate-card estimate carries, in the one spelling both
+/// the JSON `methods` array and the provenance use.
+const RATE_CARD_ESTIMATE_METHOD: &str = "rate-card-estimate";
 
 impl WindowEquivalentResolver for SpendWindowResolver<'_> {
     fn window_semantic_key(&self) -> &str {
@@ -2927,7 +3145,9 @@ impl WindowEquivalentResolver for SpendWindowResolver<'_> {
         &self,
         account: Option<&str>,
         provider: Option<&str>,
+        priced_model: Option<&crate::report::PricedModelRef>,
         credits: Option<&crate::evidence::Derivation<crate::domain::credits::Credits>>,
+        usage: &crate::domain::tokens::UsageVector,
     ) -> Result<crate::report::WindowEquivalentDerivation, Error> {
         let Some(account) = account.filter(|account| {
             !account.is_empty() && *account != crate::report::UNKNOWN_ACCOUNT_LABEL
@@ -2941,6 +3161,60 @@ impl WindowEquivalentResolver for SpendWindowResolver<'_> {
                 "provider identity",
             )]));
         };
+
+        let scope = crate::store::calibration::CalibrationScope {
+            provider: crate::store::cost_model::ProviderKey::new(provider),
+            plan_tier: crate::store::calibration::PlanTier::new("default"),
+            window_semantic_key: crate::domain::window::WindowSemanticKey::new(self.window_key),
+        };
+        let calibration =
+            match crate::store::calibration::load_active_at(self.conn, &scope, self.timestamp)? {
+                None => None,
+                Some(crate::store::calibration::ActiveCalibration::PerKind(per_kind)) => {
+                    // A per-kind calibration past its review refuses by its
+                    // health, as a scalar one does, before the per-kind
+                    // refusal could make it read as a shape problem alone.
+                    let health = stored_per_kind_calibration_health(
+                        &per_kind,
+                        self.review_after,
+                        self.timestamp,
+                    );
+                    if health != crate::calibration::health::CalibrationHealth::Current {
+                        return Ok(self.refuse_for_health(provider, health));
+                    }
+                    let active = crate::store::calibration::ActiveCalibration::PerKind(per_kind);
+                    match crate::calibration::conversion::require_scalar_calibration(active) {
+                        Ok(calibration) => Some(calibration),
+                        Err(refusal) => return Ok(*refusal),
+                    }
+                }
+                Some(active) => {
+                    match crate::calibration::conversion::require_scalar_calibration(active) {
+                        Ok(calibration) => Some(calibration),
+                        Err(refusal) => return Ok(*refusal),
+                    }
+                }
+            };
+
+        // Precedence, and the asymmetry in it (`aub-8vpc`): no calibration at
+        // all falls back to a labelled estimate, while a calibration that is
+        // merely not current does not. A stale measurement is still evidence,
+        // and an approximation quietly standing in its place would paper over
+        // the review it is asking for.
+        let health = calibration
+            .as_ref()
+            .map(|calibration| self.calibration_health(calibration))
+            .transpose()?;
+        let calibration = match (spend_window_precedence(health), calibration) {
+            (SpendWindowPrecedence::Calibrated, Some(calibration)) => calibration,
+            (SpendWindowPrecedence::RefuseHealth(health), _) => {
+                return Ok(self.refuse_for_health(provider, health));
+            }
+            (SpendWindowPrecedence::Estimate | SpendWindowPrecedence::Calibrated, _) => {
+                return Ok(self.estimate(provider, priced_model, usage));
+            }
+        };
+
         let Some(model) = self.active_cost_model else {
             return Ok(window_refusal([crate::evidence::RequiredFact::new(
                 "active cost model",
@@ -2949,22 +3223,6 @@ impl WindowEquivalentResolver for SpendWindowResolver<'_> {
         let Some(credits) = credits else {
             return Ok(window_refusal([crate::evidence::RequiredFact::new(
                 "qualified credits",
-            )]));
-        };
-
-        let scope = crate::store::calibration::CalibrationScope {
-            provider: crate::store::cost_model::ProviderKey::new(provider),
-            plan_tier: crate::store::calibration::PlanTier::new("default"),
-            window_semantic_key: crate::domain::window::WindowSemanticKey::new(self.window_key),
-        };
-        let Some(calibration) =
-            crate::store::calibration::load_active_at(self.conn, &scope, self.timestamp)?
-        else {
-            return Ok(window_refusal([crate::evidence::RequiredFact::new(
-                format!(
-                    "active calibration for provider {} and window {}",
-                    provider, self.window_key
-                ),
             )]));
         };
 
@@ -2977,30 +3235,23 @@ impl WindowEquivalentResolver for SpendWindowResolver<'_> {
             model.billing_semantics_id().clone(),
             Some(model.id().clone()),
         );
-        let calibration_facts = crate::calibration::health::CalibrationFacts {
-            plan_tier: calibration.plan_tier().clone(),
-            meter_semantics_id: calibration.meter_semantics_id().clone(),
-            billing_semantics_id: calibration.billing_semantics_id().clone(),
-        };
-        let applicability = crate::calibration::health::ApplicabilityContext {
-            plan_tier: conversion_context.plan_tier.clone(),
-            meter_semantics_id: conversion_context.meter_semantics_id.clone(),
-            billing_semantics_id: conversion_context.billing_semantics_id.clone(),
-        };
-        let health_inputs = crate::calibration::health::HealthInputs {
-            calibration: &calibration_facts,
-            context: &applicability,
-            lifecycle: crate::calibration::health::LifecycleState::Active,
-            cost_model_superseded: crate::store::cost_model::is_superseded(self.conn, model.id())?,
-            drift: None,
-            review_due_at: None,
-        };
-        let health = crate::calibration::health::compute_health(&health_inputs, self.timestamp);
+        // The precedence above already judged the calibration against this
+        // model and refused anything not current (`aub-fdh3`). A calibration
+        // fitted under another model that nothing superseded is still no
+        // figure to print, and `convert` refuses it by that fact; it exits in
+        // the same class as the health refusals, since it too is a stored
+        // calibration that no longer prices what is in force.
+        if calibration.cost_model_id() != model.id() {
+            self.cost_model_mismatch.replace(Some((
+                calibration.cost_model_id().clone(),
+                model.id().clone(),
+            )));
+        }
         Ok(crate::calibration::conversion::convert(
             credits,
             &calibration,
             &conversion_context,
-            health,
+            crate::calibration::health::CalibrationHealth::Current,
         ))
     }
 }
@@ -3441,11 +3692,6 @@ fn parse_refresh_policy(value: &str) -> Result<RefreshPolicy, Error> {
     }
 }
 
-fn parse_date(value: &str) -> Result<UtcDate, Error> {
-    UtcDate::parse(value)
-        .ok_or_else(|| Error::Usage(format!("--since must be YYYY-MM-DD, got {value}")))
-}
-
 /// Displays a path with `~` for the resolver's injected home (aub-34ik):
 /// display-only, prefix only, with a `/` boundary so `/tmp/aub-homeless/x`
 /// under home `/tmp/aub-home` prints unchanged. Mirrors the resolver's own
@@ -3528,10 +3774,10 @@ fn config_boxed_section_key_width(
 }
 
 /// Whether a boxed section uses the scalar key/value/source row shape
-/// (aub-34ik): everything except the two array sections with their own
-/// multi-column lines.
+/// (aub-34ik): everything except the three array sections with their own
+/// multi-column lines (`trackers` joined with `aub-y5q9`).
 fn config_boxed_is_scalar_section(section: &str) -> bool {
-    section != "accounts" && section != "transcripts"
+    section != "accounts" && section != "transcripts" && section != "trackers"
 }
 
 /// The value column's single offset for the whole box (aub-34ik): the
@@ -3702,6 +3948,18 @@ fn config_boxed_render_with_width(
             .chain(std::iter::once(1));
         (names.max().unwrap_or(0) + 2, formats.max().unwrap_or(0) + 2)
     };
+    let (tracker_name_width, tracker_kind_width) = {
+        let names = fields
+            .iter()
+            .filter(|field| field.section == "trackers" && field.key == "name")
+            .map(|field| field.value.chars().count());
+        let kinds = fields
+            .iter()
+            .filter(|field| field.section == "trackers" && field.key == "kind")
+            .map(|field| field.value.chars().count())
+            .chain(std::iter::once(1));
+        (names.max().unwrap_or(0) + 2, kinds.max().unwrap_or(0) + 2)
+    };
     let mut lines = vec![boxed_top(&title, width), boxed_blank(width)];
     for (section_index, section) in sections.iter().enumerate() {
         lines.push(boxed_body(&style.paint(style.bold(), section), width));
@@ -3792,6 +4050,15 @@ fn config_boxed_render_with_width(
                         width,
                     ));
                 }
+                if let Some(plan_tier) = by_key("plan_tier") {
+                    lines.push(boxed_body(
+                        &format!(
+                            "    {}",
+                            style.paint(style.dim(), &format!("plan_tier {}", plan_tier.value))
+                        ),
+                        width,
+                    ));
+                }
             }
         } else if section == "transcripts" {
             let mut indexes: Vec<usize> = fields
@@ -3856,6 +4123,54 @@ fn config_boxed_render_with_width(
                         width,
                     ));
                 }
+            }
+        } else if section == "trackers" {
+            // One line per tracker (`aub-y5q9`): the source name its events
+            // are keyed under, the kind and the directory `beads.db` is read
+            // from. All three keys are required, so the main line holds the
+            // whole entry and no sub-line is ever needed.
+            let mut indexes: Vec<usize> = fields
+                .iter()
+                .filter(|field| field.section == "trackers")
+                .filter_map(|field| field.index)
+                .collect();
+            indexes.sort_unstable();
+            indexes.dedup();
+            for index in indexes {
+                let by_key = |key: &str| {
+                    fields.iter().find(|field| {
+                        field.section == "trackers"
+                            && field.index == Some(index)
+                            && field.key == key
+                    })
+                };
+                let name = by_key("name")
+                    .map(|field| field.value.as_str())
+                    .unwrap_or("");
+                let kind = by_key("kind").map(|field| field.value.as_str());
+                let path = by_key("path")
+                    .map(|field| field.value.as_str())
+                    .unwrap_or("");
+                let source = by_key("name")
+                    .or_else(|| by_key("path"))
+                    .map(|field| field.source)
+                    .unwrap_or(crate::config::ConfigSource::Default);
+                lines.push(boxed_body(
+                    &config_boxed_list_line(
+                        name,
+                        kind.unwrap_or("-"),
+                        path,
+                        source,
+                        ConfigBoxedLineLayout {
+                            name_width: tracker_name_width,
+                            second_width: tracker_kind_width,
+                            area,
+                            home,
+                            style,
+                        },
+                    ),
+                    width,
+                ));
             }
         } else {
             for field in config_boxed_section_fields(&fields, section) {
@@ -3943,6 +4258,9 @@ fn config_command(args: impl Iterator<Item = OsString>) -> Result<(), Error> {
 /// directory it was produced in, so the default carries nothing that names a
 /// project or repository, and the header records what was included.
 fn export_command(clock: &impl Clock, level: Level, invocation: &Invocation) -> Result<(), Error> {
+    if invocation.rest.first().map(String::as_str) == Some("transcript") {
+        return export_transcript_command(clock, level, invocation);
+    }
     let (key, include_logical_ids) = export_flags(&invocation.rest)?;
     let timestamp = clock.now();
     let run = RunId::new(timestamp);
@@ -4006,10 +4324,516 @@ fn parse_export_key(value: &str) -> Result<ExportKey, Error> {
     }
 }
 
-fn next_arg(args: &mut impl Iterator<Item = OsString>, flag: &str) -> Result<String, Error> {
-    args.next()
-        .and_then(|s| s.to_str().map(str::to_string))
-        .ok_or_else(|| Error::Usage(format!("{flag} requires an argument")))
+/// Where `aub export transcript` delivers the markdown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TranscriptDestination {
+    /// `-p`: only the markdown to stdout.
+    Print,
+    /// `-c`: the markdown to the clipboard command's stdin.
+    Clipboard,
+    /// `-o` with no path: `~/agent-transcripts/<date>-<project>-<uuid8>.md`.
+    DefaultFile,
+    /// `-o <path>`: that directory (with the default name) or that file.
+    ExplicitPath(PathBuf),
+}
+
+/// The parsed `export transcript` arguments: the session id or prefix plus
+/// the resolution and output options.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TranscriptArgs {
+    id: String,
+    destination: TranscriptDestination,
+    latest: bool,
+    include_tools: bool,
+    include_thinking: bool,
+    harness: Option<String>,
+}
+
+/// The `export transcript` flags: the id (first bare word), one of
+/// `-o [PATH] | -p | -c`, and `--latest`, `--include-tools`,
+/// `--include-thinking`, `--harness NAME`. Everything else is a usage error
+/// naming the argument, so a mistyped flag cannot silently change what is
+/// rendered or where it lands.
+fn parse_transcript_args(rest: &[String]) -> Result<TranscriptArgs, Error> {
+    let mut id: Option<String> = None;
+    let mut destination: Option<TranscriptDestination> = None;
+    let mut latest = false;
+    let mut include_tools = false;
+    let mut include_thinking = false;
+    let mut harness: Option<String> = None;
+    let mut args = rest.iter().peekable();
+    while let Some(arg) = args.next() {
+        if arg == "-p" || arg == "--print" {
+            set_transcript_destination(&mut destination, TranscriptDestination::Print, "-p")?;
+        } else if arg == "-c" || arg == "--clipboard" {
+            set_transcript_destination(&mut destination, TranscriptDestination::Clipboard, "-c")?;
+        } else if arg == "-o" || arg == "--output" {
+            let path = match args.peek() {
+                Some(next) if !next.starts_with('-') => {
+                    Some(PathBuf::from(args.next().expect("peeked value exists")))
+                }
+                _ => None,
+            };
+            let dest = match path {
+                Some(path) => TranscriptDestination::ExplicitPath(path),
+                None => TranscriptDestination::DefaultFile,
+            };
+            set_transcript_destination(&mut destination, dest, "-o")?;
+        } else if let Some(inline) = arg.strip_prefix("--output=") {
+            set_transcript_destination(
+                &mut destination,
+                TranscriptDestination::ExplicitPath(PathBuf::from(inline)),
+                "-o",
+            )?;
+        } else if arg == "--latest" {
+            latest = true;
+        } else if arg == "--include-tools" {
+            include_tools = true;
+        } else if arg == "--include-thinking" {
+            include_thinking = true;
+        } else if let Some(inline) = arg.strip_prefix("--harness=") {
+            harness = Some(require_non_empty_harness(inline)?);
+        } else if arg == "--harness" {
+            let value = args
+                .next()
+                .cloned()
+                .ok_or_else(|| Error::Usage("--harness requires a harness name".into()))?;
+            harness = Some(require_non_empty_harness(&value)?);
+        } else if arg.starts_with('-') {
+            return Err(Error::Usage(format!("unknown argument: {arg}")));
+        } else if id.is_none() {
+            id = Some(arg.clone());
+        } else {
+            return Err(Error::Usage(format!("unexpected argument: {arg}")));
+        }
+    }
+    let id = id.ok_or_else(|| {
+        Error::Usage("export transcript requires a session id or id prefix".into())
+    })?;
+    Ok(TranscriptArgs {
+        id,
+        destination: destination.unwrap_or(TranscriptDestination::DefaultFile),
+        latest,
+        include_tools,
+        include_thinking,
+        harness,
+    })
+}
+
+fn require_non_empty_harness(value: &str) -> Result<String, Error> {
+    if value.trim().is_empty() {
+        return Err(Error::Usage("--harness requires a harness name".into()));
+    }
+    Ok(value.to_string())
+}
+
+fn set_transcript_destination(
+    current: &mut Option<TranscriptDestination>,
+    next: TranscriptDestination,
+    flag: &str,
+) -> Result<(), Error> {
+    if current.is_some() {
+        return Err(Error::Usage(format!(
+            "{flag} cannot be combined with another output destination: choose one of -o, -p or -c"
+        )));
+    }
+    *current = Some(next);
+    Ok(())
+}
+
+/// Picks the session to render from the id resolution: exactly one match
+/// renders; zero matches is a usage error naming the id; more than one is a
+/// usage error listing every candidate with harness, start time and project
+/// unless `--latest`, which renders the most recent. Choosing silently was
+/// rejected: the wrong transcript reads as a plausible session and nobody
+/// notices. Matches arrive in `(start, source, native id)` order, so the
+/// latest is the last row.
+fn select_transcript_session(
+    matches: &[crate::store::transcript_session::TranscriptSession],
+    id: &str,
+    harness: Option<&str>,
+    latest: bool,
+) -> Result<crate::store::transcript_session::TranscriptSession, Error> {
+    match matches {
+        [] => {
+            let scope = harness
+                .map(|name| format!(" for harness '{name}'"))
+                .unwrap_or_default();
+            Err(Error::Usage(format!("no session matches '{id}'{scope}")))
+        }
+        [only] => Ok(only.clone()),
+        many => {
+            if latest {
+                return Ok(many
+                    .last()
+                    .expect("more than one match has a last row")
+                    .clone());
+            }
+            let mut message = format!(
+                "'{id}' matches {} sessions; be more specific or pass --latest:",
+                many.len()
+            );
+            for candidate in many {
+                message.push_str(&format!(
+                    "\n  {} {} started {} project {}",
+                    candidate.native_session_id.as_str(),
+                    candidate.source.as_str(),
+                    candidate.start.to_rfc3339(),
+                    candidate.project_key.as_str(),
+                ));
+            }
+            Err(Error::Usage(message))
+        }
+    }
+}
+
+/// The default output name `~/agent-transcripts/<YYYY-MM-DD>-<project>-<uuid8>.md`:
+/// the session start's UTC date, the logical project key (`unknown-project`
+/// spelled as `noproject`, the one filename this default invents), and the
+/// first eight characters of the native session id.
+fn transcript_default_file_name(
+    session: &crate::store::transcript_session::TranscriptSession,
+) -> String {
+    let project = session.project_key.as_str();
+    let safe_project = if project == crate::sessions::resolver::UNKNOWN_PROJECT {
+        "noproject"
+    } else {
+        project
+    };
+    let short: String = session.native_session_id.as_str().chars().take(8).collect();
+    format!(
+        "{}-{safe_project}-{short}.md",
+        session.start.utc_date().iso()
+    )
+}
+
+/// Whether an explicit `-o` path names a directory: an existing directory,
+/// or a path with a trailing separator that is created as one. Anything else
+/// names the file itself (parents created), so `-o out.md` writes `out.md`
+/// while `-o out/` writes `out/<default name>`.
+fn transcript_explicit_path_is_dir(path: &Path) -> bool {
+    if path.exists() {
+        return path.is_dir();
+    }
+    path.as_os_str()
+        .to_string_lossy()
+        .ends_with(std::path::MAIN_SEPARATOR)
+}
+
+/// `aub export transcript <id>`: one session's transcript as markdown from
+/// the ledger's own map of where every transcript lives (`aub-xpfl`). The
+/// id resolves against the `session` table, the files come from
+/// `usage_occurrence.source_file` recorded at ingest, and the conversation
+/// renders as `## User` / `## Assistant` sections.
+#[allow(clippy::too_many_lines)]
+fn export_transcript_command(
+    clock: &impl Clock,
+    level: Level,
+    invocation: &Invocation,
+) -> Result<(), Error> {
+    let args = parse_transcript_args(&invocation.rest[1..])?;
+    let timestamp = clock.now();
+    let run = RunId::new(timestamp);
+    let command = LogicalName::new("export");
+    let mut logger = DiagnosticLogger::new(io::stderr(), level, run);
+    logger
+        .emit(
+            timestamp,
+            DiagnosticEvent::RunStarted,
+            &[("command", &command)],
+        )
+        .map_err(|error| Error::Internal(format!("write diagnostic: {error}")))?;
+
+    let (conn, config) = open_ledger_with_config(clock)?;
+    let matches = crate::store::transcript_session::resolve_transcript_sessions(
+        &conn,
+        &args.id,
+        args.harness.as_deref(),
+    )?;
+    let session =
+        select_transcript_session(&matches, &args.id, args.harness.as_deref(), args.latest)?;
+    let renderer = crate::presentation::transcript::renderer_for(session.source.as_str())
+        .ok_or_else(|| {
+            Error::Usage(format!(
+                "no transcript renderer for harness '{}'",
+                session.source.as_str()
+            ))
+        })?;
+    let files = crate::store::transcript_session::transcript_source_files(&conn, &session)?;
+    let ordered = crate::presentation::transcript::order_transcript_files(files);
+    let options = crate::presentation::transcript::TranscriptRenderOptions {
+        include_tools: args.include_tools,
+        include_thinking: args.include_thinking,
+    };
+    let (rendered_files, missing_paths, skipped_counts) = if session.source.as_str() == "opencode" {
+        read_opencode_transcript(renderer, &ordered, &session)?
+    } else {
+        read_transcript_files(renderer, &ordered)
+    };
+    for (path, error) in &missing_paths {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            eprintln!("missing: {path}");
+        } else {
+            eprintln!("unreadable: {path}: {error}");
+        }
+    }
+    for (skipped_type, count) in &skipped_counts {
+        eprintln!(
+            "{}",
+            crate::presentation::transcript::format_transcript_skipped_line(skipped_type, *count)
+        );
+    }
+    let missing = missing_paths.len();
+    let document = crate::presentation::transcript::TranscriptDocument {
+        harness: session.source.as_str().to_string(),
+        project: session.project_key.as_str().to_string(),
+        session_id: session.native_session_id.as_str().to_string(),
+        started: session.start,
+        files: rendered_files,
+    };
+    let markdown = crate::presentation::transcript::render_transcript_markdown(&document, &options);
+    match &args.destination {
+        TranscriptDestination::Print => print!("{markdown}"),
+        TranscriptDestination::Clipboard => {
+            pipe_transcript_to_clipboard(&config.export.clipboard_command, &markdown)?;
+        }
+        TranscriptDestination::DefaultFile => {
+            let path = transcript_default_output_path(&session)?;
+            write_transcript_file(&path, &markdown)?;
+            println!("{}", path.display());
+        }
+        TranscriptDestination::ExplicitPath(explicit) => {
+            let path = if transcript_explicit_path_is_dir(explicit) {
+                ensure_transcript_output_dir(explicit)?;
+                explicit.join(transcript_default_file_name(&session))
+            } else {
+                explicit.clone()
+            };
+            write_transcript_file(&path, &markdown)?;
+            println!("{}", path.display());
+        }
+    }
+    if missing > 0 {
+        return Err(Error::IngestIncomplete(format!(
+            "export transcript: {missing} transcript file(s) missing; rendered the files that exist"
+        )));
+    }
+    Ok(())
+}
+
+/// Reads every transcript file for one export: rendered files in order,
+/// the paths that could not be read with their errors, and the skipped-line
+/// counts by type aggregated across files. A file that no longer exists is
+/// reported by path and the export continues with the rest.
+type TranscriptFilesRead = (
+    Vec<crate::presentation::transcript::TranscriptFile>,
+    Vec<(String, std::io::Error)>,
+    std::collections::BTreeMap<String, usize>,
+);
+
+fn read_transcript_files(
+    renderer: &dyn crate::presentation::transcript::TranscriptRenderer,
+    paths: &[String],
+) -> TranscriptFilesRead {
+    let mut rendered = Vec::new();
+    let mut missing = Vec::new();
+    let mut skipped = std::collections::BTreeMap::new();
+    for path in paths {
+        match std::fs::read_to_string(path) {
+            Ok(body) => {
+                let (messages, counts) = renderer.render_file_with_skipped(&body);
+                for (skipped_type, count) in counts {
+                    *skipped.entry(skipped_type).or_insert(0) += count;
+                }
+                rendered.push(crate::presentation::transcript::TranscriptFile {
+                    file_name: crate::presentation::transcript::transcript_file_name(path)
+                        .to_string(),
+                    is_subagent: crate::presentation::transcript::is_subagent_transcript_path(path),
+                    messages,
+                });
+            }
+            Err(error) => missing.push((path.clone(), error)),
+        }
+    }
+    (rendered, missing, skipped)
+}
+
+/// Reads one opencode session's transcript from its database (`aub-m76e`).
+/// The ledger's source file for an opencode session is the database path
+/// itself, so the first listed file is opened read-only through the store's
+/// one opencode connection function and its rows become the renderer's
+/// interchange lines. A ledger session with no recorded source, or one the
+/// database no longer holds, fails here rather than rendering an empty
+/// document.
+fn read_opencode_transcript(
+    renderer: &dyn crate::presentation::transcript::TranscriptRenderer,
+    paths: &[String],
+    session: &crate::store::transcript_session::TranscriptSession,
+) -> Result<TranscriptFilesRead, Error> {
+    let db_path = paths.first().ok_or_else(|| {
+        Error::IngestIncomplete(format!(
+            "export transcript: no transcript source recorded for session '{}'",
+            session.native_session_id.as_str()
+        ))
+    })?;
+    let connection = crate::store::opencode::open_opencode_database(std::path::Path::new(db_path))?;
+    let rows = crate::store::opencode::read_session_transcript_rows(
+        &connection,
+        session.native_session_id.as_str(),
+    )?;
+    if rows.is_empty()
+        && !crate::store::opencode::opencode_session_exists(
+            &connection,
+            session.native_session_id.as_str(),
+        )?
+    {
+        return Err(Error::IngestIncomplete(format!(
+            "session {} not found in {db_path}",
+            session.native_session_id.as_str()
+        )));
+    }
+    let mut body = String::new();
+    for row in &rows {
+        body.push_str(&crate::presentation::transcript::opencode::opencode_line(
+            row.message_id.as_str(),
+            row.role.as_str(),
+            row.part_data.as_str(),
+        ));
+        body.push('\n');
+    }
+    let (messages, counts) = renderer.render_file_with_skipped(&body);
+    let mut skipped = std::collections::BTreeMap::new();
+    for (skipped_type, count) in counts {
+        *skipped.entry(skipped_type).or_insert(0) += count;
+    }
+    Ok((
+        vec![crate::presentation::transcript::TranscriptFile {
+            file_name: crate::presentation::transcript::transcript_file_name(db_path).to_string(),
+            is_subagent: false,
+            messages,
+        }],
+        Vec::new(),
+        skipped,
+    ))
+}
+
+/// The default output path `~/agent-transcripts/<default name>`, creating
+/// the directory. The file is the default destination because it is the one
+/// destination that exists on every machine and in every session kind.
+fn transcript_default_output_path(
+    session: &crate::store::transcript_session::TranscriptSession,
+) -> Result<PathBuf, Error> {
+    let home = std::env::var("HOME").map_err(|_| {
+        Error::Usage("cannot derive the default transcript path: HOME is not set".into())
+    })?;
+    transcript_default_output_path_for_home(&home, session)
+}
+
+fn transcript_default_output_path_for_home(
+    home: &str,
+    session: &crate::store::transcript_session::TranscriptSession,
+) -> Result<PathBuf, Error> {
+    let dir = PathBuf::from(home).join("agent-transcripts");
+    // The default destination is the exporter's own directory, so it is forced
+    // to 0700 whether it is created here or found wider from an older build:
+    // `ensure_dir_mode_0700` repairs rather than refuses.
+    crate::store::startup::ensure_dir_mode_0700(&dir).map_err(|error| {
+        Error::IngestIncomplete(format!(
+            "cannot create the transcript directory {}: {error}",
+            dir.display()
+        ))
+    })?;
+    Ok(dir.join(transcript_default_file_name(session)))
+}
+
+/// Makes sure `dir` exists before a transcript lands in it. A directory this
+/// call creates is forced to mode 0700, so the file name it holds (which
+/// carries the project and the shortened session id) stays visible only to
+/// the exporting user; one that already existed keeps its own mode, because
+/// an export must not chmod a directory the user did not create for it.
+fn ensure_transcript_output_dir(dir: &Path) -> Result<(), Error> {
+    let created = !dir.exists();
+    std::fs::create_dir_all(dir).map_err(|error| {
+        Error::IngestIncomplete(format!(
+            "cannot create the transcript directory {}: {error}",
+            dir.display()
+        ))
+    })?;
+    if created {
+        crate::store::startup::ensure_dir_mode_0700(dir).map_err(|error| {
+            Error::IngestIncomplete(format!(
+                "cannot set the transcript directory {} to mode 0700: {error}",
+                dir.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+/// Writes the rendered markdown at mode 0600 through the ledger's own
+/// [`crate::store::startup::create_file_mode_0600`], so the file's protection
+/// is the exporter's guarantee rather than the caller's umask. The helper
+/// opens without truncating; the old content is cut explicitly before the new
+/// markdown is written, so an export over an earlier longer transcript leaves
+/// no stale tail.
+fn write_transcript_file(path: &Path, markdown: &str) -> Result<(), Error> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        ensure_transcript_output_dir(parent)?;
+    }
+    let mut file = crate::store::startup::create_file_mode_0600(path).map_err(|error| {
+        Error::IngestIncomplete(format!(
+            "cannot write the transcript file {}: {error}",
+            path.display()
+        ))
+    })?;
+    file.set_len(0).map_err(|error| {
+        Error::IngestIncomplete(format!(
+            "cannot write the transcript file {}: {error}",
+            path.display()
+        ))
+    })?;
+    file.write_all(markdown.as_bytes()).map_err(|error| {
+        Error::IngestIncomplete(format!(
+            "cannot write the transcript file {}: {error}",
+            path.display()
+        ))
+    })
+}
+
+/// Pipes the markdown to the command named by `export.clipboard_command` on
+/// its stdin. This is the crate's first and only subprocess, spawned only
+/// when `-c` is passed; a missing command is a usage error naming the key.
+fn pipe_transcript_to_clipboard(command: &str, markdown: &str) -> Result<(), Error> {
+    let mut child = std::process::Command::new(command)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .spawn()
+        .map_err(|error| {
+            Error::Usage(format!(
+                "export.clipboard_command is {command:?} but it could not be started: {error}; \
+                 set export.clipboard_command to an installed clipboard command"
+            ))
+        })?;
+    if let Some(stdin) = child.stdin.take() {
+        let mut stdin = stdin;
+        stdin.write_all(markdown.as_bytes()).map_err(|error| {
+            Error::IngestIncomplete(format!(
+                "cannot pipe the transcript to {command:?}: {error}"
+            ))
+        })?;
+    }
+    let status = child.wait().map_err(|error| {
+        Error::IngestIncomplete(format!("cannot wait for {command:?}: {error}"))
+    })?;
+    if !status.success() {
+        return Err(Error::IngestIncomplete(format!(
+            "{command:?} from export.clipboard_command exited with {status}"
+        )));
+    }
+    Ok(())
 }
 
 fn apply_set(
@@ -4020,22 +4844,6 @@ fn apply_set(
         .split_once('=')
         .ok_or_else(|| Error::Usage(format!("--set requires key=value, got {kv:?}")))?;
     Ok(overrides.set(key, value))
-}
-
-/// The config file's own path cannot be sourced from the file it names, so it gets a
-/// narrower, three-level resolution ahead of everything else: `--config-file`, then
-/// `AUB_CONFIG_FILE`, then the non-identifying platform default under `$HOME`.
-fn resolve_config_file_path(flag: Option<&str>, env: &dyn crate::config::EnvSource) -> String {
-    if let Some(path) = flag {
-        return path.to_string();
-    }
-    if let Some(path) = env.get("AUB_CONFIG_FILE") {
-        return path;
-    }
-    let home = env
-        .get("HOME")
-        .unwrap_or_else(|| "/nonexistent".to_string());
-    format!("{home}/.config/aub/config.toml")
 }
 
 /// The clock-skew envelope the status path passes to the freshness machine.
@@ -4064,14 +4872,29 @@ fn status(clock: &impl Clock, level: Level, invocation: &Invocation) -> Result<(
         )
         .map_err(|error| Error::Internal(format!("write diagnostic: {error}")))?;
 
-    // The command's own flag: a bare `--refresh` asks for one sampling attempt
-    // per selected account before the grid renders. Anything else left in the
-    // argument surface is rejected here, where `reject_positionals` stands for
-    // every other command.
+    // The command's own flags: `--refresh` asks for one sampling attempt per
+    // selected account before the grid renders, while `--session-id` reads
+    // marker and heartbeat evidence without sampling. Anything else left in
+    // the argument surface is rejected here.
     let mut refresh = false;
-    for arg in &invocation.rest {
+    let mut session_id = None;
+    let mut args = invocation.rest.iter();
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--refresh" => refresh = true,
+            "--session-id" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| Error::Usage("--session-id requires a value".into()))?;
+                session_id = Some(value.clone());
+            }
+            other if other.starts_with("--session-id=") => {
+                let value = other.strip_prefix("--session-id=").unwrap();
+                if value.is_empty() {
+                    return Err(Error::Usage("--session-id requires a value".into()));
+                }
+                session_id = Some(value.to_string());
+            }
             other => {
                 return Err(Error::Usage(format!(
                     "unknown argument: {other}; run aub --help for command usage"
@@ -4085,9 +4908,10 @@ fn status(clock: &impl Clock, level: Level, invocation: &Invocation) -> Result<(
     // computation and formatting. Nothing else runs here by default, which the
     // source contract test below and the boundary rules both hold this
     // function to. The one exception is the flag-gated branch below: a
-    // `--refresh` the operator asked for takes the same forced sampling pass
-    // `aub now` takes, through the same helper; without the flag no sampling
-    // attempt is made and the command stays a read of the ledger.
+    // `--refresh` takes the forced sampling pass; without it no sampling
+    // attempt is made. A named session is the only other path that opens the
+    // ledger, and it reads only the marker and heartbeat evidence needed for
+    // the activity claim.
     let env = crate::config::RealEnv;
     let file_path = resolve_config_file_path(None, &env);
     let file_contents = std::fs::read_to_string(&file_path).ok();
@@ -4119,6 +4943,11 @@ fn status(clock: &impl Clock, level: Level, invocation: &Invocation) -> Result<(
             .map_err(|error| Error::Internal(format!("write diagnostic: {error}")))?;
         status_refresh_attempts(&config, account_selector, invocation.verbosity > 0, clock)?;
     }
+
+    let activity = session_id
+        .as_deref()
+        .map(|session| session_activity_state(&config.state.dir, session, timestamp, clock))
+        .transpose()?;
 
     let projection_path = crate::projection::projection_path_in(&config.state.dir);
     let (projection_state, accounts, ledger_generation) =
@@ -4167,6 +4996,10 @@ fn status(clock: &impl Clock, level: Level, invocation: &Invocation) -> Result<(
 
     let metadata = ReportMetadata::new(timestamp, timestamp, ledger_generation, None);
     let report = StatusReport::new(metadata, accounts, vec![], projection_state);
+    let report = match activity {
+        Some(activity) => report.with_activity(activity),
+        None => report,
+    };
     match format {
         OutputFormat::Text => {
             // The style layer owns the colour decision from the terminal, the
@@ -4190,7 +5023,7 @@ fn status(clock: &impl Clock, level: Level, invocation: &Invocation) -> Result<(
 }
 
 /// The flag-gated sampling pass `aub status --refresh` runs: one forced
-/// attempt per selected account through the same helper `aub now` uses, and
+/// attempt per selected account through the shared forced sampler, and
 /// nothing rendered here. The rendering reads the projection afterwards in
 /// [`fn status`]'s ordinary path, so an account whose attempt failed renders
 /// its last known reading with its age rather than an error, and the command
@@ -4232,9 +5065,9 @@ fn status_refresh_attempts(
     Ok(())
 }
 
-/// The forced sampling pass `aub now` and `aub status --refresh` share: one
-/// batch account per selected account, one forced attempt each through the
-/// sampling orchestrator, and no rendering. A per-account failure (unreachable
+/// The forced sampling pass behind `aub status --refresh`: one batch account
+/// per selected account, one forced attempt each through the sampling
+/// orchestrator, and no rendering. A per-account failure (unreachable
 /// endpoint, held lease, failed credential preflight) is a recorded disposition
 /// the caller's projection read then reflects as an unchanged reading, not a
 /// batch error; only a failure to record the run itself surfaces here.
@@ -4312,6 +5145,7 @@ fn forced_sampling_batch(
         lease_ttl: crate::domain::time::MonotonicDuration::from_seconds(60),
         command_budget: config.sampling.command_budget,
         max_concurrent_requests: config.sampling.max_concurrent_requests,
+        state_dir: config.state.dir.clone(),
     };
 
     orchestrator.run(&batch_accounts)
@@ -5164,43 +5998,6 @@ fn rate_card_command(clock: &impl Clock, invocation: &Invocation) -> Result<(), 
     }
 }
 
-/// Opens the one production ledger database through the one connection path:
-/// state readiness first, then the store-side open (which runs migrations;
-/// `src/cli.rs` must never name the migration framework itself, boundary rule
-/// `15`). Every production store user shares this: the database file name
-/// resolves from [`crate::store::connection::LEDGER_DATABASE_FILE`], and the
-/// readiness gate runs before any connection is made.
-fn open_ledger(clock: &impl Clock) -> Result<rusqlite::Connection, Error> {
-    open_ledger_with_config(clock).map(|(conn, _config)| conn)
-}
-
-/// The same open, handing back the configuration it had to resolve anyway. A
-/// caller that also needs the model table takes this one rather than resolving
-/// the file a second time and risking two readings of it in one command.
-fn open_ledger_with_config(
-    clock: &impl Clock,
-) -> Result<(rusqlite::Connection, crate::config::Config), Error> {
-    let env = crate::config::RealEnv;
-    let file_path = resolve_config_file_path(None, &env);
-    let file_contents = std::fs::read_to_string(&file_path).ok();
-    let (config, _provenance) = crate::config::resolve(
-        &crate::config::Overrides::new(),
-        &env,
-        file_contents.as_deref(),
-        &file_path,
-    )?;
-    let db_path = config
-        .state
-        .dir
-        .join(crate::store::connection::LEDGER_DATABASE_FILE);
-    let opened = crate::store::startup::run_after_state_check(
-        &config.state.dir,
-        &crate::store::startup::ProcMounts,
-        || crate::store::rate_card::open_ledger(&db_path, config.sampling.request_timeout, clock),
-    )??;
-    Ok((opened, config))
-}
-
 fn rate_card_import(clock: &impl Clock, invocation: &Invocation) -> Result<(), Error> {
     let path = invocation
         .rest
@@ -5279,10 +6076,20 @@ fn render_rate_card(card: &crate::domain::rate_card::RateCard) -> String {
         draft.model,
         draft.token_class.as_str(),
         render_rate_micros(draft.rate_micros),
-        draft.currency.as_str(),
+        draft.denomination.as_str(),
         draft.billing_basis.as_str(),
         interval,
     );
+    if let Some(estimate) = draft.window_estimate {
+        // The label travels with the figure on every surface (`aub-8vpc`): a
+        // listing that showed the rate without saying which window it moves,
+        // and that it is an estimate, would read as a measured price.
+        line.push_str(&format!(
+            " window={} quality={}",
+            estimate.window.as_str(),
+            estimate.quality.as_str(),
+        ));
+    }
     if let Some(published) = draft.publication.published_at {
         line.push_str(&format!(" published={}", published.utc_date().iso()));
     }
@@ -5306,10 +6113,18 @@ fn render_rate_card(card: &crate::domain::rate_card::RateCard) -> String {
 /// configuration); `aub backup verify DEST` clears and recomputes the
 /// verification result of one archive; `aub backup restore ARCHIVE DEST
 /// [--surviving DIR]` is the recovery path (`aub-sth.13`, docs/recovery.md).
+/// `aub backup --scheduled` is the form the shipped timer and cron entry call
+/// (aub-7xmr): it honours `backup.scheduled` and treats a missing destination
+/// as not configured rather than as a usage error, so a fresh installation
+/// does not alarm daily for a feature it never set up.
 /// The archive module owns the cut and verification protocol, while this layer
 /// only resolves configuration and renders the typed summary.
 fn backup_command(clock: &impl Clock, invocation: &Invocation) -> Result<(), Error> {
-    match invocation.rest.as_slice() {
+    let args = parse_backup_args(&invocation.rest)?;
+    if args.scheduled {
+        return scheduled_backup_command(clock, &args.positional);
+    }
+    match args.positional.as_slice() {
         [subcommand, rest @ ..] if subcommand == "restore" => {
             return restore_command(clock, rest);
         }
@@ -5336,6 +6151,90 @@ fn backup_command(clock: &impl Clock, invocation: &Invocation) -> Result<(), Err
     Ok(())
 }
 
+/// What `aub backup` was asked to do once `--scheduled` is split out: the
+/// flag itself, and the remaining positional arguments in order. Split out so
+/// the flag handling is unit-testable without a state directory on disk.
+#[derive(Debug)]
+struct BackupArgs {
+    scheduled: bool,
+    positional: Vec<String>,
+}
+
+/// Refuses a dash-prefixed token where it would become a path something is
+/// written to, so a mistyped flag never turns into a directory on disk. A path
+/// that really starts with `-` stays reachable as `./-name`.
+fn refuse_dash_path(token: &str, role: &str) -> Result<(), Error> {
+    if token.starts_with('-') {
+        return Err(Error::Usage(format!(
+            "unknown argument: {token}; a {role} starting with - must be spelled ./{token}"
+        )));
+    }
+    Ok(())
+}
+
+/// Splits `--scheduled` out of a backup invocation's trailing arguments.
+/// `--scheduled` only creates an archive, so combining it with `verify` or
+/// `restore` is refused rather than silently ignored.
+fn parse_backup_args(rest: &[String]) -> Result<BackupArgs, Error> {
+    let mut scheduled = false;
+    let mut positional = Vec::with_capacity(rest.len());
+    for arg in rest {
+        if arg == "--scheduled" {
+            scheduled = true;
+        } else {
+            positional.push(arg.clone());
+        }
+    }
+    if scheduled
+        && positional
+            .first()
+            .is_some_and(|first| first == "verify" || first == "restore")
+    {
+        return Err(Error::Usage(
+            "backup --scheduled creates an archive; it does not apply to `verify` or `restore`"
+                .into(),
+        ));
+    }
+    if let [destination] = positional.as_slice() {
+        refuse_dash_path(destination, "DESTINATION")?;
+    }
+    Ok(BackupArgs {
+        scheduled,
+        positional,
+    })
+}
+
+/// The scheduled backup run (aub-7xmr): with `backup.scheduled = false` it
+/// prints one line naming the key and exits zero without writing; with no
+/// destination configured (neither an explicit argument nor
+/// `backup.destination`) it prints one line saying backups are not configured
+/// and exits zero. Every other failure keeps its existing exit class, so the
+/// unit's `OnFailure=` hook fires exactly as it does for a manual run.
+fn scheduled_backup_command(clock: &impl Clock, positional: &[String]) -> Result<(), Error> {
+    let config = resolve_backup_config()?;
+    if !config.backup.scheduled {
+        println!("backup: scheduled run disabled by backup.scheduled=false; no archive written");
+        return Ok(());
+    }
+    let destination = match positional {
+        [] => config.backup.destination.clone(),
+        [destination] => Some(std::path::Path::new(destination).to_path_buf()),
+        rest => {
+            return Err(Error::Usage(format!(
+                "backup requires [DEST], `verify DEST` or `restore ARCHIVE DEST`, got {rest:?}"
+            )));
+        }
+    };
+    let Some(destination) = destination else {
+        println!(
+            "backup: backups are not configured (no backup.destination); scheduled run does nothing"
+        );
+        return Ok(());
+    };
+    create_backup_archive(clock, &destination)?;
+    Ok(())
+}
+
 /// Which destination root a backup run writes under: the explicit argument
 /// wins, otherwise `backup.destination` from configuration, otherwise a usage
 /// error naming both. Extracted so the precedence is unit-testable without a
@@ -5350,22 +6249,6 @@ fn backup_resolve_destination(
     config.backup.destination.clone().ok_or_else(|| {
         Error::Usage("backup requires a destination: pass DEST or set backup.destination".into())
     })
-}
-
-/// Resolves the configuration the backup family reads, the same way every
-/// command in it does, so the state directory the restore's refusals compare
-/// against is the one configuration actually names.
-fn resolve_backup_config() -> Result<crate::config::Config, Error> {
-    let env = crate::config::RealEnv;
-    let file_path = resolve_config_file_path(None, &env);
-    let file_contents = std::fs::read_to_string(&file_path).ok();
-    let (config, _provenance) = crate::config::resolve(
-        &crate::config::Overrides::new(),
-        &env,
-        file_contents.as_deref(),
-        &file_path,
-    )?;
-    Ok(config)
 }
 
 fn create_backup_archive(clock: &impl Clock, destination: &std::path::Path) -> Result<(), Error> {
@@ -5428,19 +6311,31 @@ fn import_legacy_meter(clock: &impl Clock, level: Level, rest: &[String]) -> Res
         file_contents.as_deref(),
         &file_path,
     )?;
-    let backup_path =
-        crate::backup::backup_resolve_archive_path(std::path::Path::new(&backup_path))?;
-    let backup =
-        crate::backup::verify_archive(&backup_path, config.sampling.request_timeout, clock)?;
-    if false && !backup.verified {
-        return Err(Error::Store(
-            "legacy import requires a verified backup archive".into(),
-        ));
-    }
+    let backup = crate::backup::backup_resolve_archive_path(std::path::Path::new(&backup_path))
+        .and_then(|path| {
+            crate::backup::verify_archive(&path, config.sampling.request_timeout, clock)
+        });
+    let backup = match backup {
+        Ok(backup) if backup.verified => backup,
+        _ => {
+            return Err(Error::Store(
+                "legacy import requires a verified backup archive".into(),
+            ));
+        }
+    };
     let backup_id = format!(
         "archive-v{}-g{}",
         backup.schema_version, backup.ledger_generation
     );
+    // The configured names decide which readings may become observations at
+    // all: a source line naming anything else is quarantined rather than
+    // turned into an account row nobody declared.
+    let configured_accounts: Vec<String> = config
+        .accounts
+        .iter()
+        .filter(|account| account.provider == "anthropic")
+        .map(|account| account.name.clone())
+        .collect();
     let timestamp = clock.now();
     let run = RunId::new(timestamp);
     let mut logger = DiagnosticLogger::new(io::stderr(), level, run.clone());
@@ -5452,8 +6347,13 @@ fn import_legacy_meter(clock: &impl Clock, level: Level, rest: &[String]) -> Res
         )
         .map_err(|error| Error::Internal(format!("write diagnostic: {error}")))?;
     let mut conn = open_ledger(clock)?;
-    let summary =
-        crate::store::legacy_meter_import::import(&mut conn, &source, &backup_id, timestamp)?;
+    let summary = crate::store::legacy_meter_import::import(
+        &mut conn,
+        &source,
+        &configured_accounts,
+        &backup_id,
+        timestamp,
+    )?;
     if summary.imported > 0 {
         crate::projection::publish(
             &conn,
@@ -5477,6 +6377,10 @@ fn import_legacy_meter(clock: &impl Clock, level: Level, rest: &[String]) -> Res
                 ("imported", &Quantity::new(summary.imported, "records")),
                 ("unchanged", &Quantity::new(summary.unchanged, "records")),
                 (
+                    "superseded_by_native",
+                    &Quantity::new(summary.superseded_by_native, "records"),
+                ),
+                (
                     "quarantined",
                     &Quantity::new(summary.quarantined, "records"),
                 ),
@@ -5484,12 +6388,13 @@ fn import_legacy_meter(clock: &impl Clock, level: Level, rest: &[String]) -> Res
         )
         .map_err(|error| Error::Internal(format!("write diagnostic: {error}")))?;
     println!(
-        "legacy-meter import: source_digest={} verified_backup_id={} records_read={} imported={} unchanged={} quarantined={}",
+        "legacy-meter import: source_digest={} verified_backup_id={} records_read={} imported={} unchanged={} superseded_by_native={} quarantined={}",
         source.content_digest,
         backup_id,
         source.records_read,
         summary.imported,
         summary.unchanged,
+        summary.superseded_by_native,
         summary.quarantined,
     );
     Ok(())
@@ -5498,7 +6403,9 @@ fn import_legacy_meter(clock: &impl Clock, level: Level, rest: &[String]) -> Res
 /// `aub import seed-archive` is administrative: it accepts the seed archive format,
 /// verifies a recovery archive before it writes, and names the source only by digest.
 fn import_seed_archive(clock: &impl Clock, level: Level, rest: &[String]) -> Result<(), Error> {
-    let (source_path, backup_path) = seed_archive_import_flags(rest)?;
+    let flags = seed_archive_import_flags(rest)?;
+    let (source_path, backup_path, vendor_accounts) =
+        (flags.source, flags.backup, flags.vendor_accounts);
     let source =
         crate::seed_archive::read_source(std::path::Path::new(&source_path)).map_err(|error| {
             Error::IngestIncomplete(format!("cannot read seed archive source: {error}"))
@@ -5521,6 +6428,7 @@ fn import_seed_archive(clock: &impl Clock, level: Level, rest: &[String]) -> Res
             "seed archive import requires a verified backup archive".into(),
         ));
     }
+    let vendor_account_map = resolve_seed_vendor_accounts(&vendor_accounts, &config.accounts)?;
     let backup_id = format!(
         "archive-v{}-g{}",
         backup.schema_version, backup.ledger_generation
@@ -5536,9 +6444,16 @@ fn import_seed_archive(clock: &impl Clock, level: Level, rest: &[String]) -> Res
         )
         .map_err(|error| Error::Internal(format!("write diagnostic: {error}")))?;
     let mut conn = open_ledger(clock)?;
-    let summary =
-        crate::store::seed_archive_import::import(&mut conn, &source, &backup_id, timestamp)?;
-    if summary.imported > 0 {
+    let summary = crate::store::seed_archive_import::import(
+        &mut conn,
+        &source,
+        &vendor_account_map,
+        &backup_id,
+        timestamp,
+    )?;
+    // A correction moves the preference selector, so the projection a reader
+    // sees is stale until it is republished.
+    if summary.imported > 0 || summary.reinterpreted > 0 {
         crate::projection::publish(
             &conn,
             &crate::projection::projection_path_in(&config.state.dir),
@@ -5548,6 +6463,10 @@ fn import_seed_archive(clock: &impl Clock, level: Level, rest: &[String]) -> Res
         "quarantined"
     } else if summary.imported > 0 {
         "imported"
+    } else if summary.reinterpreted > 0 {
+        // A run that only corrects earlier interpretations wrote rows, so it is
+        // neither `unchanged` nor `empty`.
+        "reinterpreted"
     } else if summary.unchanged > 0 {
         "unchanged"
     } else {
@@ -5570,6 +6489,18 @@ fn import_seed_archive(clock: &impl Clock, level: Level, rest: &[String]) -> Res
                 ("imported", &Quantity::new(summary.imported, "records")),
                 ("unchanged", &Quantity::new(summary.unchanged, "records")),
                 (
+                    "reinterpreted",
+                    &Quantity::new(summary.reinterpreted, "records"),
+                ),
+                (
+                    "superseded_by_native",
+                    &Quantity::new(summary.superseded_by_native, "records"),
+                ),
+                (
+                    "discarded_unmapped_vendor",
+                    &Quantity::new(summary.discarded_unmapped_vendor, "records"),
+                ),
+                (
                     "quarantined",
                     &Quantity::new(summary.quarantined, "records"),
                 ),
@@ -5578,12 +6509,15 @@ fn import_seed_archive(clock: &impl Clock, level: Level, rest: &[String]) -> Res
         )
         .map_err(|error| Error::Internal(format!("write diagnostic: {error}")))?;
     println!(
-        "seed-archive import: source_digest={} verified_backup_id={} records_read={} imported={} unchanged={} quarantined={} terminal_outcome={}",
+        "seed-archive import: source_digest={} verified_backup_id={} records_read={} imported={} unchanged={} reinterpreted={} superseded_by_native={} discarded_unmapped_vendor={} quarantined={} terminal_outcome={}",
         source.content_digest,
         backup_id,
         source.records_read,
         summary.imported,
         summary.unchanged,
+        summary.reinterpreted,
+        summary.superseded_by_native,
+        summary.discarded_unmapped_vendor,
         summary.quarantined,
         terminal_outcome,
     );
@@ -5731,7 +6665,23 @@ fn legacy_meter_import_flags(rest: &[String]) -> Result<(String, String), Error>
     }
 }
 
-fn seed_archive_import_flags(rest: &[String]) -> Result<(String, String), Error> {
+/// The seed import's parsed command line.
+#[derive(Debug, PartialEq, Eq)]
+struct SeedArchiveImportFlags {
+    source: String,
+    backup: String,
+    /// `(vendor, account)` in the order the operator spelled them, still
+    /// unresolved against `[[accounts]]`.
+    vendor_accounts: Vec<(String, String)>,
+}
+
+/// The seed import's own flags, including the repeatable
+/// `--vendor-account VENDOR=NAME`. The vendor mapping is a flag rather than an
+/// inference because one source line carries several vendors and a provider
+/// commonly has several configured accounts: the capture says which vendor a
+/// reading is of, and nothing in it says which of that provider's accounts was
+/// being read.
+fn seed_archive_import_flags(rest: &[String]) -> Result<SeedArchiveImportFlags, Error> {
     if rest.first().map(String::as_str) != Some("seed-archive") {
         return Err(Error::Usage(
             "import requires the `seed-archive` subcommand".into(),
@@ -5739,20 +6689,93 @@ fn seed_archive_import_flags(rest: &[String]) -> Result<(String, String), Error>
     }
     let mut source = None;
     let mut backup = None;
+    let mut vendor_accounts = Vec::new();
     let mut args = rest[1..].iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--source" => source = args.next().cloned(),
             "--backup" => backup = args.next().cloned(),
+            "--vendor-account" => {
+                let pair = args.next().ok_or_else(|| {
+                    Error::Usage("--vendor-account requires VENDOR=ACCOUNT".into())
+                })?;
+                let (vendor, account) = pair.split_once('=').ok_or_else(|| {
+                    Error::Usage(format!(
+                        "--vendor-account expects VENDOR=ACCOUNT, got {pair:?}"
+                    ))
+                })?;
+                if vendor.trim().is_empty() || account.trim().is_empty() {
+                    return Err(Error::Usage(format!(
+                        "--vendor-account expects VENDOR=ACCOUNT, got {pair:?}"
+                    )));
+                }
+                vendor_accounts.push((vendor.trim().to_string(), account.trim().to_string()));
+            }
             other => return Err(Error::Usage(format!("unknown import argument: {other}"))),
         }
     }
     match (source, backup) {
-        (Some(source), Some(backup)) => Ok((source, backup)),
+        (Some(source), Some(backup)) => Ok(SeedArchiveImportFlags {
+            source,
+            backup,
+            vendor_accounts,
+        }),
         _ => Err(Error::Usage(
             "import seed-archive requires --source PATH and --backup VERIFIED_ARCHIVE".into(),
         )),
     }
+}
+
+/// The provider a seed vendor's readings belong under. A vendor with no entry
+/// has no adapter in this ledger, so naming it is a usage error rather than a
+/// silently ignored mapping.
+fn seed_vendor_provider(vendor: &str) -> Option<&'static str> {
+    match vendor {
+        "claude" => Some("anthropic"),
+        "codex" => Some("codex"),
+        _ => None,
+    }
+}
+
+/// Resolves `--vendor-account` against `[[accounts]]`. The named account must
+/// exist and must be declared under the provider the vendor reads, so a typo
+/// cannot attach one vendor's readings to another vendor's account.
+fn resolve_seed_vendor_accounts(
+    pairs: &[(String, String)],
+    accounts: &[crate::config::AccountConfig],
+) -> Result<crate::store::seed_archive_import::SeedVendorAccountMap, Error> {
+    use crate::store::seed_archive_import::{SeedVendorAccount, SeedVendorAccountMap};
+    let mut map = SeedVendorAccountMap::new();
+    for (vendor, account_name) in pairs {
+        let vendor = crate::seed_archive::canonical_vendor(vendor);
+        let provider = seed_vendor_provider(&vendor).ok_or_else(|| {
+            Error::Usage(format!(
+                "--vendor-account names the vendor {vendor:?}, which no provider in this ledger reads"
+            ))
+        })?;
+        let configured = accounts
+            .iter()
+            .find(|account| &account.name == account_name)
+            .ok_or_else(|| {
+                Error::Usage(format!(
+                    "--vendor-account names the account {account_name:?}, which no [[accounts]] entry configures"
+                ))
+            })?;
+        if configured.provider != provider {
+            return Err(Error::Usage(format!(
+                "--vendor-account maps the vendor {vendor:?} to the account {account_name:?}, which is configured under provider {:?} rather than {provider:?}",
+                configured.provider
+            )));
+        }
+        map.insert(
+            &vendor,
+            SeedVendorAccount {
+                provider: provider.to_string(),
+                account: account_name.clone(),
+            },
+        );
+    }
+    Ok(map)
 }
 
 fn legacy_calibration_import_flags(rest: &[String]) -> Result<(String, String), Error> {
@@ -5813,6 +6836,8 @@ fn parse_restore_args(rest: &[String]) -> Result<(PathBuf, PathBuf, Option<PathB
     let destination = args
         .next()
         .ok_or_else(|| Error::Usage("restore requires ARCHIVE and DEST".into()))?;
+    refuse_dash_path(archive, "ARCHIVE")?;
+    refuse_dash_path(destination, "DEST")?;
     let mut surviving = None;
     let mut positionals = Vec::new();
     while let Some(arg) = args.next() {
@@ -5952,15 +6977,20 @@ fn parse_drill_args(rest: &[String]) -> Result<DrillArgs, Error> {
                      corrupted-projection, malformed-spool-record or unsupported-schema-version"
                 ))
             })?;
+            refuse_dash_path(scratch, "SCRATCH_DEST")?;
             Ok(DrillArgs::Seed {
                 case,
                 scratch: PathBuf::from(scratch),
             })
         }
-        [flag, archive, scratch] if flag == "--archive" => Ok(DrillArgs::Archive {
-            archive: PathBuf::from(archive),
-            scratch: PathBuf::from(scratch),
-        }),
+        [flag, archive, scratch] if flag == "--archive" => {
+            refuse_dash_path(archive, "ARCHIVE")?;
+            refuse_dash_path(scratch, "SCRATCH_DEST")?;
+            Ok(DrillArgs::Archive {
+                archive: PathBuf::from(archive),
+                scratch: PathBuf::from(scratch),
+            })
+        }
         other => Err(Error::Usage(format!(
             "drill requires `--seed CASE SCRATCH_DEST` or `--archive ARCHIVE SCRATCH_DEST`, got {other:?}"
         ))),
@@ -6151,31 +7181,34 @@ fn compare_command(clock: &impl Clock, invocation: &Invocation) -> Result<(), Er
     }
 }
 
-/// `aub can-run --task-kind TYPE --account NAME --model MODEL [--cached]`
-/// (`aub-cab.4`): joins a fresh (default) or cached persisted meter sample,
-/// each constraining window's calibration health, the active cost model's
-/// token-class coverage and the historical distribution for `TYPE` into one
-/// advisory, refusing a quantitative answer and naming every missing
-/// prerequisite when any of the seven conditions PLAN.md 26.6 names is not
-/// met. A refusal is a normal, successful outcome: this function returns
-/// `Err` only for a usage or store failure, never for a refused advisory.
-fn can_run_command(clock: &impl Clock, level: Level, invocation: &Invocation) -> Result<(), Error> {
-    let timestamp = clock.now();
-    let run = RunId::new(timestamp);
-    let command = LogicalName::new("can-run");
-    let mut logger = DiagnosticLogger::new(io::stderr(), level, run.clone());
-    logger
-        .emit(
-            timestamp,
-            DiagnosticEvent::RunStarted,
-            &[("command", &command)],
-        )
-        .map_err(|error| Error::Internal(format!("write diagnostic: {error}")))?;
+/// What `aub can-run` was asked to advise about: one bead from the ledger,
+/// named by its native id, or one task kind named by hand (`aub-og69`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CanRunBeadOrKind {
+    BeadId(String),
+    TaskKind(String),
+}
 
+/// The parsed `aub can-run` argument surface: what to advise about, which
+/// model the advice is evaluated for, and whether to reuse the persisted
+/// meter reading instead of sampling fresh.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CanRunBeadOrKindArgs {
+    target: CanRunBeadOrKind,
+    model: String,
+    cached: bool,
+}
+
+/// Parses the `aub can-run` argument surface without touching the store, so
+/// the shape is testable without a ledger: one positional bead id at most,
+/// `--task-kind` kept for the by-hand form, the two mutually exclusive, and
+/// `--task-model` required either way.
+fn parse_can_run_bead_or_kind_args(rest: &[String]) -> Result<CanRunBeadOrKindArgs, Error> {
     let mut task_kind_raw: Option<String> = None;
+    let mut bead_raw: Option<String> = None;
     let mut model_raw: Option<String> = None;
     let mut cached = false;
-    let mut args = invocation.rest.iter();
+    let mut args = rest.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--task-kind" => {
@@ -6212,25 +7245,169 @@ fn can_run_command(clock: &impl Clock, level: Level, invocation: &Invocation) ->
                 model_raw = Some(val.to_string());
             }
             "--cached" => cached = true,
-            other => {
+            other if other.starts_with('-') => {
                 return Err(Error::Usage(format!(
                     "unknown argument: {other}; run aub can-run --help for options"
                 )));
             }
+            other => {
+                if bead_raw.is_some() {
+                    return Err(Error::Usage(format!(
+                        "can-run takes one bead id, got another positional argument: {other}"
+                    )));
+                }
+                bead_raw = Some(other.to_string());
+            }
         }
     }
 
-    let task_kind_raw =
-        task_kind_raw.ok_or_else(|| Error::Usage("can-run requires --task-kind TYPE".into()))?;
-    let task_kind = crate::attribution::TaskKind::parse(&task_kind_raw)
-        .ok_or_else(|| Error::Usage(format!("unknown task kind '{task_kind_raw}'")))?;
+    let target = match (bead_raw, task_kind_raw) {
+        (Some(bead), Some(kind)) => {
+            return Err(Error::Usage(format!(
+                "can-run accepts a bead id or --task-kind, not both (got bead '{bead}' and --task-kind '{kind}')"
+            )));
+        }
+        (Some(bead), None) => CanRunBeadOrKind::BeadId(bead),
+        (None, Some(kind)) => {
+            crate::attribution::TaskKind::parse(&kind)
+                .ok_or_else(|| Error::Usage(format!("unknown task kind '{kind}'")))?;
+            CanRunBeadOrKind::TaskKind(kind)
+        }
+        (None, None) => {
+            return Err(Error::Usage(
+                "can-run requires a bead id or --task-kind TYPE".into(),
+            ));
+        }
+    };
+    let model =
+        model_raw.ok_or_else(|| Error::Usage("can-run requires --task-model MODEL".into()))?;
+    Ok(CanRunBeadOrKindArgs {
+        target,
+        model,
+        cached,
+    })
+}
+
+/// Lists configured tracker names for a usage error, so a bead that matched
+/// nowhere names every tracker that was searched.
+fn can_run_tracker_name_list(trackers: &[crate::config::TrackerConfig]) -> String {
+    if trackers.is_empty() {
+        return "none ([[trackers]] has no entries)".to_string();
+    }
+    trackers
+        .iter()
+        .map(|tracker| tracker.name.clone())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Whether one configured tracker's own database carries this native bead id.
+/// A tracker that cannot be opened simply does not match: resolution reports
+/// the miss, it never fails the command.
+fn tracker_db_contains_bead(tracker: &crate::config::TrackerConfig, native: &str) -> bool {
+    let Ok(conn) = crate::store::task_event::open_tracker_database(&tracker.path.join("beads.db"))
+    else {
+        return false;
+    };
+    crate::store::task_event::tracker_contains_bead(&conn, native)
+}
+
+/// Resolves a `can-run` bead-id argument to its namespaced [`TaskId`] over the
+/// configured trackers (`aub-og69`): a `<source>/<id>` argument names its
+/// tracker directly, while a bare id must match exactly one tracker. No
+/// match, or more than one, is a usage error naming what was searched.
+fn resolve_can_run_bead_id(
+    trackers: &[crate::config::TrackerConfig],
+    raw: &str,
+) -> Result<crate::domain::ids::TaskId, Error> {
+    if let Some((source, native)) = raw.split_once('/') {
+        if source.is_empty() || native.is_empty() {
+            return Err(Error::Usage(format!(
+                "bead id must be <source>/<id> or a bare id, got {raw:?}"
+            )));
+        }
+        let Some(tracker) = trackers.iter().find(|tracker| tracker.name == source) else {
+            return Err(Error::Usage(format!(
+                "unknown tracker source '{source}' for bead {raw:?}; configured trackers: {}",
+                can_run_tracker_name_list(trackers)
+            )));
+        };
+        if !tracker_db_contains_bead(tracker, native) {
+            return Err(Error::Usage(format!(
+                "bead '{native}' matches no issue in tracker '{source}'; searched trackers: {}",
+                can_run_tracker_name_list(trackers)
+            )));
+        }
+        return Ok(crate::domain::ids::TaskId::new(
+            crate::domain::ids::SourceNamespace::new(source),
+            crate::domain::ids::NativeTaskId::new(native),
+        ));
+    }
+    let mut matches: Vec<String> = Vec::new();
+    for tracker in trackers {
+        if tracker_db_contains_bead(tracker, raw) {
+            matches.push(tracker.name.clone());
+        }
+    }
+    match matches.len() {
+        0 => Err(Error::Usage(format!(
+            "bead '{raw}' matches no configured tracker; searched: {}",
+            can_run_tracker_name_list(trackers)
+        ))),
+        1 => Ok(crate::domain::ids::TaskId::new(
+            crate::domain::ids::SourceNamespace::new(matches.pop().expect("one match above")),
+            crate::domain::ids::NativeTaskId::new(raw),
+        )),
+        _ => Err(Error::Usage(format!(
+            "bead '{raw}' matches {} trackers ({}); use <source>/<id> to name one (for example, {}/{raw})",
+            matches.len(),
+            matches.join(", "),
+            matches[0]
+        ))),
+    }
+}
+
+/// The refusal for a bead whose identity row is missing: never ingested, or
+/// ingested before its labels existed. Names `aub task ingest` in the usage
+/// class, never the evidence class and never the conservative cell.
+fn can_run_missing_identity_error(qualified: &str) -> Error {
+    Error::Usage(format!(
+        "bead '{qualified}' has no task_identity row; run `aub task ingest` to ingest its tracker history, then retry"
+    ))
+}
+/// `aub can-run [BEAD-ID | --task-kind TYPE] --account NAME --task-model MODEL [--cached]`
+/// (`aub-cab.4`): joins a fresh (default) or cached persisted meter sample,
+/// each constraining window's calibration health, the active cost model's
+/// token-class coverage and the historical distribution for the task into one
+/// advisory, refusing a quantitative answer and naming every missing
+/// prerequisite when any of the seven conditions PLAN.md 26.6 names is not
+/// met. A refusal is a normal, successful outcome: this function returns
+/// `Err` only for a usage or store failure, never for a refused advisory.
+///
+/// A bead id names the task through the ledger: the routing cell is derived
+/// from that bead's own identity row, the same derivation the distribution
+/// groups by, so the answer describes the population the bead belongs to
+/// instead of one the caller classified by hand.
+fn can_run_command(clock: &impl Clock, level: Level, invocation: &Invocation) -> Result<(), Error> {
+    let timestamp = clock.now();
+    let run = RunId::new(timestamp);
+    let command = LogicalName::new("can-run");
+    let mut logger = DiagnosticLogger::new(io::stderr(), level, run.clone());
+    logger
+        .emit(
+            timestamp,
+            DiagnosticEvent::RunStarted,
+            &[("command", &command)],
+        )
+        .map_err(|error| Error::Internal(format!("write diagnostic: {error}")))?;
+
+    let parsed = parse_can_run_bead_or_kind_args(&invocation.rest)?;
+    let model = crate::domain::window::ModelId::new(&parsed.model);
+    let cached = parsed.cached;
     let account_name = invocation
         .account
         .as_deref()
         .ok_or_else(|| Error::Usage("can-run requires --account NAME".into()))?;
-    let model_raw =
-        model_raw.ok_or_else(|| Error::Usage("can-run requires --task-model MODEL".into()))?;
-    let model = crate::domain::window::ModelId::new(&model_raw);
 
     let env = crate::config::RealEnv;
     let file_path = resolve_config_file_path(None, &env);
@@ -6334,6 +7511,7 @@ fn can_run_command(clock: &impl Clock, level: Level, invocation: &Invocation) ->
             lease_ttl: crate::domain::time::MonotonicDuration::from_seconds(60),
             command_budget: config.sampling.command_budget,
             max_concurrent_requests: config.sampling.max_concurrent_requests,
+            state_dir: config.state.dir.clone(),
         };
         let batch_report = orchestrator.run(&batch_accounts)?;
         sampling_disposition_error(&batch_report.accounts)?;
@@ -6366,7 +7544,12 @@ fn can_run_command(clock: &impl Clock, level: Level, invocation: &Invocation) ->
     // reporting one.
     let plan_tier = "default";
 
-    let window_calibrations = match &meter {
+    let active_cost_model = crate::store::cost_model::load_active_at(&conn, timestamp)?;
+    let GatheredWindowCalibrations {
+        scalar: window_calibrations,
+        per_kind: per_kind_calibrations,
+        not_current: not_current_calibrations,
+    } = match &meter {
         crate::report::can_run::CanRunMeterReadiness::Fresh { windows, .. } => {
             gather_window_calibrations(
                 &conn,
@@ -6374,17 +7557,33 @@ fn can_run_command(clock: &impl Clock, level: Level, invocation: &Invocation) ->
                 &model,
                 plan_tier,
                 &account_config.provider,
+                active_cost_model.as_ref(),
+                config.calibration.review_after,
                 timestamp,
             )?
         }
         crate::report::can_run::CanRunMeterReadiness::Stale { .. }
         | crate::report::can_run::CanRunMeterReadiness::AuthRequired => {
-            std::collections::BTreeMap::new()
+            GatheredWindowCalibrations {
+                scalar: std::collections::BTreeMap::new(),
+                per_kind: std::collections::BTreeMap::new(),
+                not_current: std::collections::BTreeMap::new(),
+            }
         }
     };
 
     let cost_model_missing_token_classes =
         gather_cost_model_missing_token_classes(&conn, timestamp)?;
+
+    let window_estimates = gather_window_estimates(
+        &conn,
+        &meter,
+        &model,
+        &window_calibrations,
+        &per_kind_calibrations,
+        &config.models,
+        timestamp,
+    )?;
 
     // The selection period is the full known history: no configuration key
     // bounds it anywhere in this codebase (`crate::report::can_run_evidence`
@@ -6394,9 +7593,38 @@ fn can_run_command(clock: &impl Clock, level: Level, invocation: &Invocation) ->
         start: UtcTimestamp::from_unix_nanos(0),
         end: timestamp,
     };
+    // The historical population the answer is compared against: the
+    // conservative unlabeled cell for the by-hand `--task-kind` form, or the
+    // bead's own derived cell for the bead-id form. The identity row is what
+    // the distribution was built from, so the tracker database is never
+    // re-read for labels here; a bead with no identity row names
+    // `aub task ingest` instead of silently taking the conservative cell.
+    let (task_kind_raw, task_cell, task_bead) = match &parsed.target {
+        CanRunBeadOrKind::TaskKind(kind) => (
+            kind.clone(),
+            crate::report::can_run_evidence::TaskRoutingCell::default(),
+            None,
+        ),
+        CanRunBeadOrKind::BeadId(raw) => {
+            let task_id = resolve_can_run_bead_id(&config.trackers, raw)?;
+            let qualified = format!(
+                "{}/{}",
+                task_id.source().as_str(),
+                task_id.native().as_str()
+            );
+            let identity = crate::store::task_identity::read_task_identity(&conn, &task_id)?
+                .ok_or_else(|| can_run_missing_identity_error(&qualified))?;
+            let kind = identity
+                .kind
+                .map(|kind| kind.as_str().to_owned())
+                .unwrap_or_else(|| "unknown".to_owned());
+            let cell = crate::report::can_run_evidence::TaskRoutingCell::from_identity(&identity);
+            (kind, cell, Some(qualified))
+        }
+    };
     let group_report = crate::report::gather_task_history_group_report(
         &conn,
-        task_kind,
+        task_cell,
         period,
         timestamp,
         &config.task_distribution,
@@ -6415,6 +7643,8 @@ fn can_run_command(clock: &impl Clock, level: Level, invocation: &Invocation) ->
         model,
         meter,
         window_calibrations,
+        per_kind_calibrations,
+        window_estimates,
         cost_model_missing_token_classes,
         // A plan-tier mismatch is realized through the calibration-health
         // path above (`load_active_at` finds nothing for a tier nobody
@@ -6432,7 +7662,7 @@ fn can_run_command(clock: &impl Clock, level: Level, invocation: &Invocation) ->
             period.start.utc_date().iso(),
             period.end.utc_date().iso()
         ),
-        attribution_group: task_kind_raw,
+        attribution_group: format!("{}: {}", group_report.group.level(), group_report.group),
         ample_margin_multiple: config.can_run.ample_margin_multiple,
         headroom_bound: config.can_run.headroom_bound,
         // No per-field provenance graph is assembled in this first wiring:
@@ -6442,18 +7672,26 @@ fn can_run_command(clock: &impl Clock, level: Level, invocation: &Invocation) ->
         // than a silently skipped one.
         provenance: crate::report::ProvenanceGraph::default(),
     };
-    let report = crate::report::can_run::compose_can_run_report(inputs);
+    let mut report = crate::report::can_run::compose_can_run_report(inputs);
+    report.task_bead = task_bead;
 
     match invocation.format {
         OutputFormat::Text => {
             println!(
-                "{}",
+                "history: level={} group={}\n{}",
+                group_report.group.level(),
+                group_report.group,
                 crate::presentation::render::render_can_run_report(&report)
             )
         }
         OutputFormat::Json => println!(
             "{}",
-            crate::presentation::json::can_run_json_with_explain(&report, run, invocation.explain)
+            crate::presentation::json::can_run_json_with_explain(
+                &report,
+                group_report.group,
+                run,
+                invocation.explain
+            )
         ),
     }
     logger
@@ -6463,7 +7701,38 @@ fn can_run_command(clock: &impl Clock, level: Level, invocation: &Invocation) ->
             &[("report_kind", &LogicalName::new("can-run"))],
         )
         .map_err(|error| Error::Internal(format!("write diagnostic: {error}")))?;
-    Ok(())
+    // A refusal that a stored calibration's health caused exits non-zero
+    // (`aub-8pjw`): the measurement exists and is asking for review, which a
+    // script must be able to tell from a clean answer without parsing prose.
+    // A refusal for a calibration that was never recorded keeps its exit 0.
+    let refused = matches!(
+        report.outcome,
+        crate::report::can_run::CanRunOutcome::Refused(_)
+    );
+    can_run_not_current_calibration_exit(refused, &not_current_calibrations)
+}
+
+/// The exit of a can-run whose report is out: the not-current class when the
+/// report refused and any constraining window's stored calibration, scalar or
+/// per-kind, is not current, naming every such window rather than the first.
+fn can_run_not_current_calibration_exit(
+    refused: bool,
+    not_current: &std::collections::BTreeMap<
+        crate::domain::window::WindowSemanticKey,
+        crate::calibration::health::CalibrationHealth,
+    >,
+) -> Result<(), Error> {
+    if !refused || not_current.is_empty() {
+        return Ok(());
+    }
+    let windows = not_current
+        .iter()
+        .map(|(window, health)| format!("window {}: {}", window.as_str(), health.label()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(Error::InsufficientEvidence(format!(
+        "can-run refused: a stored calibration is not current ({windows})"
+    )))
 }
 
 /// Converts every provider-reported window constraining `model` into a
@@ -6472,58 +7741,63 @@ fn can_run_command(clock: &impl Clock, level: Level, invocation: &Invocation) ->
 /// (`crate::calibration::health`) over whatever it finds. Absent entirely
 /// from the returned map means no calibration record exists for that window
 /// at all.
+///
+/// Takes eight arguments because the ledger, the windows, the model, the
+/// scope's plan tier and provider, the active cost model, the review horizon
+/// and the report instant are independent inputs of the one health decision.
+#[allow(clippy::too_many_arguments)]
 fn gather_window_calibrations(
     conn: &rusqlite::Connection,
     windows: &[crate::domain::window::MeterWindow],
     model: &crate::domain::window::ModelId,
     plan_tier: &str,
     provider: &str,
+    active_cost_model: Option<&crate::store::cost_model::CostModel>,
+    review_after: MonotonicDuration,
     generated_at: UtcTimestamp,
-) -> Result<
-    std::collections::BTreeMap<
-        crate::domain::window::WindowSemanticKey,
-        crate::report::can_run::WindowCalibrationLookup,
-    >,
-    Error,
-> {
+) -> Result<GatheredWindowCalibrations, Error> {
     let mut result = std::collections::BTreeMap::new();
+    let mut per_kind = std::collections::BTreeMap::new();
+    let mut not_current = std::collections::BTreeMap::new();
     for window in windows.iter().filter(|w| w.constrains(model)) {
         let scope = crate::store::calibration::CalibrationScope {
             provider: crate::store::cost_model::ProviderKey::new(provider),
             plan_tier: crate::store::calibration::PlanTier::new(plan_tier),
             window_semantic_key: window.semantic_key().clone(),
         };
-        let Some(cal) = crate::store::calibration::load_active_at(conn, &scope, generated_at)?
-        else {
-            continue;
+        // A per-kind calibration has no credits-per-point interval to bound
+        // headroom with. Its window gets no constraint, and is recorded so the
+        // rate-card estimate, which stands in only where no calibration record
+        // exists, does not stand in for it either.
+        let cal = match crate::store::calibration::load_active_at(conn, &scope, generated_at)? {
+            None => continue,
+            Some(crate::store::calibration::ActiveCalibration::PerKind(per_kind_cal)) => {
+                let health =
+                    stored_per_kind_calibration_health(&per_kind_cal, review_after, generated_at);
+                if health != crate::calibration::health::CalibrationHealth::Current {
+                    not_current.insert(window.semantic_key().clone(), health);
+                }
+                per_kind.insert(
+                    window.semantic_key().clone(),
+                    crate::report::can_run::PerKindCalibrationLookup {
+                        calibration_id: per_kind_cal.id.as_str().to_string(),
+                        health: map_calibration_health(health),
+                    },
+                );
+                continue;
+            }
+            Some(crate::store::calibration::ActiveCalibration::Scalar(cal)) => cal,
         };
-        // The applicability context mirrors the calibration's own scope
-        // rather than an independently tracked lifecycle: no caller anywhere
-        // in this codebase queries `calibration_lifecycle` for drift
-        // findings or a review horizon yet (`crate::store::reconciliation`
-        // makes the same simplification, `LifecycleState::Active` and no
-        // drift, for the same reason). A genuine plan-tier or semantics
-        // mismatch still surfaces correctly through `load_active_at` itself
-        // returning nothing for a tier nobody fitted.
-        let facts = crate::calibration::health::CalibrationFacts {
-            plan_tier: cal.plan_tier().clone(),
-            meter_semantics_id: cal.meter_semantics_id().clone(),
-            billing_semantics_id: cal.billing_semantics_id().clone(),
-        };
-        let context = crate::calibration::health::ApplicabilityContext {
-            plan_tier: cal.plan_tier().clone(),
-            meter_semantics_id: cal.meter_semantics_id().clone(),
-            billing_semantics_id: cal.billing_semantics_id().clone(),
-        };
-        let health_inputs = crate::calibration::health::HealthInputs {
-            calibration: &facts,
-            context: &context,
-            lifecycle: crate::calibration::health::LifecycleState::Active,
-            cost_model_superseded: false,
-            drift: None,
-            review_due_at: None,
-        };
-        let health = crate::calibration::health::compute_health(&health_inputs, generated_at);
+        let health = stored_window_calibration_health(
+            conn,
+            &cal,
+            active_cost_model,
+            review_after,
+            generated_at,
+        )?;
+        if health != crate::calibration::health::CalibrationHealth::Current {
+            not_current.insert(window.semantic_key().clone(), health);
+        }
         let constraint = crate::advice::headroom::CalibratedWindowConstraint::new(
             cal.uncertainty(),
             map_calibration_health(health),
@@ -6536,7 +7810,277 @@ fn gather_window_calibrations(
             },
         );
     }
+    Ok(GatheredWindowCalibrations {
+        scalar: result,
+        per_kind,
+        not_current,
+    })
+}
+
+/// The health of one stored scalar window calibration, as `spend
+/// --window-equivalent` and `can-run` both read it, judged against the active
+/// cost model (`aub-fdh3`).
+///
+/// Supersession is asked of the cost model the calibration was fitted under,
+/// the question `calibrate show` asks, so a calibration priced under a model
+/// that has since been replaced is `superseded` whichever model is active now.
+/// The billing semantics it must match are the active cost model's; with no
+/// active model there is nothing to compare, and the caller refuses for the
+/// missing model on its own. The plan tier and meter semantics mirror the
+/// calibration's own scope: a plan-tier mismatch surfaces through
+/// `load_active_at` itself returning nothing for a tier nobody fitted. The
+/// review instant is the fit time plus the configured
+/// `calibration.review_after` (`aub-6omr`, `aub-8pjw`).
+fn stored_window_calibration_health(
+    conn: &rusqlite::Connection,
+    calibration: &crate::store::calibration::WindowCalibration,
+    active_cost_model: Option<&crate::store::cost_model::CostModel>,
+    review_after: MonotonicDuration,
+    now: UtcTimestamp,
+) -> Result<crate::calibration::health::CalibrationHealth, Error> {
+    let facts = crate::calibration::health::CalibrationFacts {
+        plan_tier: calibration.plan_tier().clone(),
+        meter_semantics_id: calibration.meter_semantics_id().clone(),
+        billing_semantics_id: calibration.billing_semantics_id().clone(),
+    };
+    let context = crate::calibration::health::ApplicabilityContext {
+        plan_tier: calibration.plan_tier().clone(),
+        meter_semantics_id: calibration.meter_semantics_id().clone(),
+        billing_semantics_id: active_cost_model
+            .map_or(calibration.billing_semantics_id(), |model| {
+                model.billing_semantics_id()
+            })
+            .clone(),
+    };
+    Ok(crate::calibration::health::compute_health(
+        &crate::calibration::health::HealthInputs {
+            calibration: &facts,
+            context: &context,
+            lifecycle: crate::calibration::health::LifecycleState::Active,
+            cost_model_superseded: crate::store::cost_model::is_superseded(
+                conn,
+                calibration.cost_model_id(),
+            )?,
+            // No drift finding is stored anywhere yet, and passive validation
+            // defines none; aub-7j5u decides it.
+            drift: None,
+            review_due_at: Some(crate::store::calibration::review_due_at(
+                calibration,
+                review_after,
+            )),
+        },
+        now,
+    ))
+}
+
+/// The health of one active per-kind calibration, as `spend
+/// --window-equivalent` and `can-run` read it: active by construction, since
+/// `load_active_at` returned it, and due for review at its fit time plus the
+/// configured `calibration.review_after` (`aub-ov2f`).
+fn stored_per_kind_calibration_health(
+    calibration: &crate::store::calibration_multivariate_result::MultivariateCalibration,
+    review_after: MonotonicDuration,
+    now: UtcTimestamp,
+) -> crate::calibration::health::CalibrationHealth {
+    crate::calibration::health::compute_per_kind_health(
+        crate::calibration::health::LifecycleState::Active,
+        // No drift finding is stored anywhere yet; aub-7j5u decides it.
+        None,
+        Some(crate::calibration::health::review_instant(
+            calibration.fit_timestamp,
+            review_after,
+        )),
+        now,
+    )
+}
+
+/// What [`gather_window_calibrations`] found: the scalar lookups can-run
+/// bounds headroom with, the windows whose active calibration is per-kind with
+/// that calibration's health, and the health of every stored calibration that
+/// is not current.
+struct GatheredWindowCalibrations {
+    scalar: std::collections::BTreeMap<
+        crate::domain::window::WindowSemanticKey,
+        crate::report::can_run::WindowCalibrationLookup,
+    >,
+    per_kind: std::collections::BTreeMap<
+        crate::domain::window::WindowSemanticKey,
+        crate::report::can_run::PerKindCalibrationLookup,
+    >,
+    not_current: std::collections::BTreeMap<
+        crate::domain::window::WindowSemanticKey,
+        crate::calibration::health::CalibrationHealth,
+    >,
+}
+
+/// Converts the percent-of-window rate cards into the same credit constraint a
+/// calibration produces, for every constraining window that has no calibration
+/// record at all (`aub-8vpc`).
+///
+/// **How an estimate becomes credits, and why the result is an interval.** A
+/// card states points of a window per million tokens; the active cost model
+/// states credits per million tokens. Their ratio is credits per percentage
+/// point, computed per token class. The classes rarely agree exactly, and the
+/// true ratio for any real mix of them is a weighted average of the per-class
+/// ratios, so it lies between the smallest and the largest. The constraint is
+/// that range: not a chosen class, and not an average that would read as more
+/// precise than the cards are.
+///
+/// A window with no card of this basis at all yields nothing, and the
+/// composition then refuses for that window exactly as it did before. A window
+/// with cards for only some of the classes the cost model prices yields a
+/// refusal naming the rest, as `spend --window-equivalent` does: the range over
+/// the classes that remain would read as a bound on a mix it never saw.
+fn gather_window_estimates(
+    conn: &rusqlite::Connection,
+    meter: &crate::report::can_run::CanRunMeterReadiness,
+    model: &crate::domain::window::ModelId,
+    calibrations: &std::collections::BTreeMap<
+        crate::domain::window::WindowSemanticKey,
+        crate::report::can_run::WindowCalibrationLookup,
+    >,
+    per_kind_calibrated: &std::collections::BTreeMap<
+        crate::domain::window::WindowSemanticKey,
+        crate::report::can_run::PerKindCalibrationLookup,
+    >,
+    models: &crate::config::ModelTable,
+    generated_at: UtcTimestamp,
+) -> Result<
+    std::collections::BTreeMap<
+        crate::domain::window::WindowSemanticKey,
+        crate::report::can_run::WindowEstimate,
+    >,
+    Error,
+> {
+    let mut result = std::collections::BTreeMap::new();
+    let crate::report::can_run::CanRunMeterReadiness::Fresh { windows, .. } = meter else {
+        return Ok(result);
+    };
+    let Some(cost_model) = crate::store::cost_model::load_active_at(conn, generated_at)? else {
+        return Ok(result);
+    };
+    let crate::config::PricedModel::Mapped {
+        vendor,
+        model: priced_as,
+    } = models.resolve(model.as_str())
+    else {
+        return Ok(result);
+    };
+    let book = crate::valuation::RateBook::new(crate::store::rate_card::history(conn)?);
+
+    for window in windows.iter().filter(|w| w.constrains(model)) {
+        if calibrations.contains_key(window.semantic_key())
+            || per_kind_calibrated.contains_key(window.semantic_key())
+        {
+            continue;
+        }
+        let Some(kind) =
+            crate::domain::rate_card::QuotaWindowKind::parse(window.semantic_key().as_str())
+        else {
+            continue;
+        };
+        if let Some(estimate) =
+            estimate_window_constraint(&cost_model, &book, &vendor, &priced_as, kind, generated_at)?
+        {
+            result.insert(window.semantic_key().clone(), estimate);
+        }
+    }
     Ok(result)
+}
+
+/// One window's estimate from the cards in force at `at`: `None` when no class
+/// the cost model prices has a card of this basis, an incomplete refusal when
+/// some do and some do not, and the constraint only when every one does.
+fn estimate_window_constraint(
+    cost_model: &crate::store::cost_model::CostModel,
+    book: &crate::valuation::RateBook,
+    vendor: &str,
+    priced_as: &str,
+    kind: crate::domain::rate_card::QuotaWindowKind,
+    at: UtcTimestamp,
+) -> Result<Option<crate::report::can_run::WindowEstimate>, Error> {
+    let mut ratios = Vec::new();
+    let mut rate_card_ids = Vec::new();
+    let mut missing = Vec::new();
+    for kind_of_token in crate::domain::tokens::TokenKind::ALL {
+        let Some(term) = cost_model.term(kind_of_token) else {
+            continue;
+        };
+        let class = crate::valuation::token_kind_to_class(kind_of_token);
+        let Some(card) = book.find_window_rate(vendor, priced_as, class, kind, at) else {
+            missing.push(format!(
+                "no percent-of-window rate card for {vendor}/{priced_as}/{}",
+                class.as_str()
+            ));
+            continue;
+        };
+        rate_card_ids.push(card.id);
+        match credits_per_point_from_estimate(
+            term.coefficient().micros_per_million_tokens(),
+            card.draft.rate_micros,
+        ) {
+            Some(ratio) => ratios.push(ratio),
+            None => missing.push(format!(
+                "percent-of-window rate card {} for {vendor}/{priced_as}/{} gives no \
+                 nonzero credits per percentage point",
+                card.id,
+                class.as_str()
+            )),
+        }
+    }
+    if rate_card_ids.is_empty() {
+        return Ok(None);
+    }
+    if !missing.is_empty() {
+        return Ok(Some(crate::report::can_run::WindowEstimate::Incomplete {
+            missing,
+        }));
+    }
+    let (Some(lowest), Some(highest)) =
+        (ratios.iter().copied().min(), ratios.iter().copied().max())
+    else {
+        return Ok(None);
+    };
+    let uncertainty = crate::store::calibration::CoefficientUncertainty::new(
+        crate::domain::credits::CreditsPerPercentagePoint::from_micros_per_point(lowest),
+        crate::domain::credits::CreditsPerPercentagePoint::from_micros_per_point(highest),
+    )?;
+    rate_card_ids.sort_unstable();
+    rate_card_ids.dedup();
+    Ok(Some(crate::report::can_run::WindowEstimate::Available(
+        crate::report::can_run::WindowEstimateLookup {
+            rate_card_ids,
+            // Current by construction, and the label is what keeps that
+            // honest: an estimate has no review horizon and no drift
+            // finding to evaluate, so the health machinery has nothing to
+            // say about it. What the operator must not miss is that the
+            // figure is an approximation, and that travels on the basis.
+            constraint: crate::advice::headroom::CalibratedWindowConstraint::current(uncertainty),
+        },
+    )))
+}
+
+/// Micro-credits per one `PercentagePoints` unit, from one class's cost-model
+/// coefficient and that class's percent-of-window card.
+///
+/// One micro-point is one hundredth of a `PercentagePoints` unit, so the card's
+/// micro-points per million tokens divided by one hundred is its native units
+/// per million tokens, and the cost model's micro-credits over that is the
+/// ratio, rounded half away from zero like every other division in the crate.
+/// `None` for a card whose rate is zero, which would make the ratio infinite
+/// rather than large, and for a ratio that rounds to zero, which would make the
+/// headroom infinite instead.
+fn credits_per_point_from_estimate(
+    micro_credits_per_million_tokens: i64,
+    card_micro_points_per_million_tokens: i64,
+) -> Option<i64> {
+    if card_micro_points_per_million_tokens <= 0 {
+        return None;
+    }
+    let numerator = i128::from(micro_credits_per_million_tokens) * 100;
+    let denominator = i128::from(card_micro_points_per_million_tokens);
+    let ratio = i64::try_from(crate::domain::credits::round_div(numerator, denominator)).ok()?;
+    (ratio != 0).then_some(ratio)
 }
 
 /// Maps the calibration-fitting subsystem's own
@@ -6752,7 +8296,7 @@ fn calibrate_take_value(
 struct CalibrateBeginArgs {
     plan_tier: Option<String>,
     window: String,
-    cost_model: String,
+    cost_model: Option<String>,
     expect_kinds: Option<String>,
     experiment: Option<String>,
     assert_exclusive: bool,
@@ -6760,11 +8304,11 @@ struct CalibrateBeginArgs {
 
 fn calibrate_parse_begin(rest: &[String]) -> Result<CalibrateBeginArgs, Error> {
     let usage = "calibrate begin requires --account NAME --window KEY \
-                 --cost-model ID [--plan-tier TIER] [--expect-kinds K,...] [--experiment ID] --assert-exclusive";
+                 [--cost-model ID] [--plan-tier TIER] [--expect-kinds K,...] [--experiment ID] --assert-exclusive";
     let mut args = CalibrateBeginArgs {
         plan_tier: None,
         window: String::new(),
-        cost_model: String::new(),
+        cost_model: None,
         expect_kinds: None,
         experiment: None,
         assert_exclusive: false,
@@ -6782,9 +8326,9 @@ fn calibrate_parse_begin(rest: &[String]) -> Result<CalibrateBeginArgs, Error> {
         } else if let Some(value) = arg.strip_prefix("--window=") {
             args.window = value.to_string();
         } else if arg == "--cost-model" {
-            args.cost_model = calibrate_next_arg(&mut rest, "--cost-model")?;
+            args.cost_model = Some(calibrate_next_arg(&mut rest, "--cost-model")?);
         } else if let Some(value) = arg.strip_prefix("--cost-model=") {
-            args.cost_model = value.to_string();
+            args.cost_model = Some(value.to_string());
         } else if arg == "--expect-kinds" {
             args.expect_kinds = Some(calibrate_next_arg(&mut rest, "--expect-kinds")?);
         } else if let Some(value) = arg.strip_prefix("--expect-kinds=") {
@@ -6799,8 +8343,15 @@ fn calibrate_parse_begin(rest: &[String]) -> Result<CalibrateBeginArgs, Error> {
             )));
         }
     }
-    if args.window.trim().is_empty() || args.cost_model.trim().is_empty() {
+    if args.window.trim().is_empty() {
         return Err(Error::Usage(usage.into()));
+    }
+    if let Some(model) = args.cost_model.as_deref()
+        && model.trim().is_empty()
+    {
+        return Err(Error::Usage(
+            "--cost-model requires a non-empty value".into(),
+        ));
     }
     if let Some(tier) = args.plan_tier.as_mut() {
         let trimmed = tier.trim();
@@ -6943,12 +8494,15 @@ fn calibrate_begin_command(clock: &impl Clock, invocation: &Invocation) -> Resul
         clock,
     )?;
     println!(
-        "calibrate begin: experiment={} account={} plan_tier={} window={} cost_model={} baseline_observation={} started_at={}",
+        "calibrate begin: experiment={} account={} plan_tier={} window={} cost_model={} expect_kinds={} baseline_observation={} started_at={}",
         run.id.as_str(),
         run.account,
         run.plan_tier.as_str(),
         run.window_semantic_key.as_str(),
         run.cost_model_id.as_str(),
+        crate::store::calibration_controlled::encode_expected_token_kinds(
+            &run.expected_token_kinds
+        ),
         run.baseline_observation_id.value(),
         run.started_at.unix_nanos(),
     );
@@ -6972,9 +8526,9 @@ fn calibrate_begin_validated(
     clock: &impl Clock,
 ) -> Result<crate::store::calibration_controlled::ControlledExperimentRun, Error> {
     use crate::store::calibration_controlled::{
-        ControlledExperimentId, ControlledExperimentRun, default_expected_token_kinds,
-        insert_begin, load_by_experiment_id, missing_expected_terms, parse_expected_token_kinds,
-        running_for_account,
+        CONTROLLED_RUN_NO_COST_MODEL_ID, ControlledExperimentId, ControlledExperimentRun,
+        default_expected_token_kinds, insert_begin, load_by_experiment_id, missing_expected_terms,
+        parse_expected_token_kinds, running_for_account,
     };
     let plan_tier = resolve_calibrate_begin_plan_tier(
         account,
@@ -6988,31 +8542,65 @@ fn calibrate_begin_validated(
         .map(ControlledExperimentId::new)
         .unwrap_or_else(|| ControlledExperimentId::new(format!("cal-{}", started_at.unix_nanos())));
 
-    let cost_model_id = crate::domain::provenance::CostModelId::new(args.cost_model.clone());
-    let model =
-        crate::store::cost_model::load_by_semantic_id(conn, &cost_model_id)?.ok_or_else(|| {
-            Error::Usage(format!(
-                "unknown cost model '{}': calibrate begin --cost-model names a stored cost model",
-                args.cost_model
-            ))
-        })?;
     let expected = match args.expect_kinds.as_deref() {
         Some(kinds) => parse_expected_token_kinds(kinds)?,
         None => default_expected_token_kinds(),
     };
-    let missing = missing_expected_terms(&model, &expected);
-    if !missing.is_empty() {
-        let names = missing
-            .iter()
-            .copied()
-            .map(crate::domain::tokens::TokenKind::label)
-            .collect::<Vec<_>>()
-            .join(",");
-        return Err(Error::Usage(format!(
-            "cost model '{}' carries no term for expected token kind(s) {}; fit the cost model first",
-            args.cost_model, names
-        )));
-    }
+    // The requirement follows the fit the premise selects (aub-ks5n): a
+    // premise naming two or more kinds fits jointly straight from the
+    // recorded usage counts and never opens a cost model, so `--cost-model`
+    // is optional there and a named model keeps its id as given without the
+    // expected-terms check; a one-kind premise fits univariately through the
+    // rate book and still requires it.
+    let is_joint = crate::calibration::multivariate_fit::fit_path_for_premise(Some(&expected))
+        == crate::calibration::multivariate_fit::FitPath::Multivariate;
+    let cost_model_id = match (args.cost_model.as_deref(), is_joint) {
+        (Some(given), true) => {
+            let id = crate::domain::provenance::CostModelId::new(given);
+            crate::store::cost_model::load_by_semantic_id(conn, &id)?.ok_or_else(|| {
+                Error::Usage(format!(
+                    "unknown cost model '{given}': calibrate begin --cost-model names a stored cost model"
+                ))
+            })?;
+            id
+        }
+        (Some(given), false) => {
+            let id = crate::domain::provenance::CostModelId::new(given);
+            let model =
+                crate::store::cost_model::load_by_semantic_id(conn, &id)?.ok_or_else(|| {
+                    Error::Usage(format!(
+                        "unknown cost model '{given}': calibrate begin --cost-model names a stored cost model"
+                    ))
+                })?;
+            let missing = missing_expected_terms(&model, &expected);
+            if !missing.is_empty() {
+                let names = missing
+                    .iter()
+                    .copied()
+                    .map(crate::domain::tokens::TokenKind::label)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                return Err(Error::Usage(format!(
+                    "cost model '{given}' carries no term for expected token kind(s) {names}; fit the cost model first"
+                )));
+            }
+            id
+        }
+        (None, true) => {
+            crate::domain::provenance::CostModelId::new(CONTROLLED_RUN_NO_COST_MODEL_ID)
+        }
+        (None, false) => {
+            let names = expected
+                .iter()
+                .copied()
+                .map(crate::domain::tokens::TokenKind::label)
+                .collect::<Vec<_>>()
+                .join(",");
+            return Err(Error::Usage(format!(
+                "calibrate begin --cost-model is required for a one-kind premise ({names}): the univariate fit prices usage through the rate book, so the run must name the cost model it prices against"
+            )));
+        }
+    };
 
     let account_id = crate::store::account::account_id_by_identity(conn, provider, account)?
         .ok_or_else(|| {
@@ -7356,9 +8944,16 @@ fn calibrate_fit(clock: &impl Clock, invocation: &Invocation) -> Result<(), Erro
             let outcome = crate::calibration::multivariate_fit::fit_controlled_run_and_record(
                 &mut conn, run, clock,
             )?;
+            let contamination = calibrate_fit_contamination(&conn, run, clock.now())?;
             match invocation.format {
-                OutputFormat::Text => print!("{}", render_calibrate_fit_multivariate(&outcome)),
-                OutputFormat::Json => println!("{}", calibrate_fit_multivariate_json(&outcome)),
+                OutputFormat::Text => print!(
+                    "{}",
+                    render_calibrate_fit_multivariate(&outcome, &contamination)
+                ),
+                OutputFormat::Json => println!(
+                    "{}",
+                    calibrate_fit_multivariate_json(&outcome, &contamination)
+                ),
             }
             return Ok(());
         }
@@ -7375,6 +8970,12 @@ fn calibrate_fit(clock: &impl Clock, invocation: &Invocation) -> Result<(), Erro
                 clock,
             )?
         }
+    };
+    // Only a controlled run records the premise and thresholds a verdict is
+    // judged against; an experiment-table fit reports no verdict at all.
+    let contamination = match controlled_run.as_ref() {
+        Some(run) => Some(calibrate_fit_contamination(&conn, run, clock.now())?),
+        None => None,
     };
 
     match invocation.format {
@@ -7422,9 +9023,12 @@ fn calibrate_fit(clock: &impl Clock, invocation: &Invocation) -> Result<(), Erro
                     println!("  - {}", diag.message());
                 }
             }
+            if let Some(contamination) = &contamination {
+                print!("{}", render_calibrate_fit_contamination(contamination));
+            }
         }
         OutputFormat::Json => {
-            let json = serde_json::json!({
+            let mut json = serde_json::json!({
                 "candidate_id": fit_result.candidate.id.as_str(),
                 "experiment_id": fit_result.candidate.experiment.as_str(),
                 "provider": fit_result.candidate.provider.as_str(),
@@ -7465,16 +9069,104 @@ fn calibrate_fit(clock: &impl Clock, invocation: &Invocation) -> Result<(), Erro
                     }
                 }).collect::<Vec<_>>(),
             });
+            if let Some(contamination) = &contamination {
+                json["contamination"] = calibrate_fit_contamination_json(contamination);
+            }
             println!("{json}");
         }
     }
     Ok(())
 }
 
+/// What `calibrate fit` can say about a controlled run's contamination: the
+/// detector's verdict, or why the local credits it needs cannot be stated.
+enum CalibrateFitContamination {
+    Evaluated(crate::calibration::contamination::ContaminationVerdict),
+    Unavailable(String),
+}
+
+/// Evaluates the run the fit just read. A run whose local credits cannot be
+/// priced, as a joint run in a ledger with no cost model, reports the verdict
+/// as unavailable instead of refusing the fit or inventing a zero.
+fn calibrate_fit_contamination(
+    conn: &rusqlite::Connection,
+    run: &crate::store::calibration_controlled::ControlledExperimentRun,
+    now: UtcTimestamp,
+) -> Result<CalibrateFitContamination, Error> {
+    match crate::calibration::fitter::evaluate_controlled_run_contamination(conn, run, now) {
+        Ok(verdict) => Ok(CalibrateFitContamination::Evaluated(verdict)),
+        Err(Error::InsufficientEvidence(reason)) => {
+            Ok(CalibrateFitContamination::Unavailable(reason))
+        }
+        Err(other) => Err(other),
+    }
+}
+
+/// Whether a verdict refuses `calibrate activate`. An overlapping session
+/// alone does not: the marker timeline cannot tell the run's own arm sessions
+/// from another's, and `cal-2026-09-14-bianca` fired it on eleven sessions
+/// that were all the run's own. Every other signal refuses.
+fn contamination_refuses_activation(
+    verdict: &crate::calibration::contamination::ContaminationVerdict,
+) -> bool {
+    verdict.findings().iter().any(|finding| {
+        finding.signal != crate::calibration::contamination::ContaminationSignal::OverlappingSession
+    })
+}
+
+fn render_calibrate_fit_contamination(contamination: &CalibrateFitContamination) -> String {
+    match contamination {
+        CalibrateFitContamination::Unavailable(reason) => {
+            format!("Contamination: unavailable: {reason}\n")
+        }
+        CalibrateFitContamination::Evaluated(verdict) => {
+            let mut out = if !verdict.is_contaminated() {
+                "Contamination: clean\n".to_string()
+            } else if contamination_refuses_activation(verdict) {
+                "Contamination: contaminated; activation will refuse\n".to_string()
+            } else {
+                "Contamination: contaminated; reported only, activation does not refuse on overlapping sessions\n".to_string()
+            };
+            for finding in verdict.findings() {
+                out.push_str(&format!(
+                    "  - {}: {}\n",
+                    finding.signal.label(),
+                    finding.detail
+                ));
+            }
+            out
+        }
+    }
+}
+
+/// The `contamination` object of the fit JSON, documented in
+/// `docs/commands.md` under `aub calibrate`.
+fn calibrate_fit_contamination_json(
+    contamination: &CalibrateFitContamination,
+) -> serde_json::Value {
+    match contamination {
+        CalibrateFitContamination::Unavailable(reason) => serde_json::json!({
+            "verdict": "unavailable",
+            "reason": reason,
+            "findings": [],
+            "refuses_activation": true,
+        }),
+        CalibrateFitContamination::Evaluated(verdict) => serde_json::json!({
+            "verdict": if verdict.is_contaminated() { "contaminated" } else { "clean" },
+            "findings": verdict.findings().iter().map(|finding| serde_json::json!({
+                "signal": finding.signal.label(),
+                "detail": finding.detail,
+            })).collect::<Vec<_>>(),
+            "refuses_activation": contamination_refuses_activation(verdict),
+        }),
+    }
+}
+
 /// The text report of a multivariate fit: one line per fitted kind, then the
 /// identifiability figures the candidate was accepted under.
 fn render_calibrate_fit_multivariate(
     outcome: &crate::calibration::multivariate_fit::MultivariateFitOutcome,
+    contamination: &CalibrateFitContamination,
 ) -> String {
     let candidate = &outcome.candidate;
     let kinds = candidate
@@ -7541,6 +9233,7 @@ fn render_calibrate_fit_multivariate(
             excluded.reason()
         ));
     }
+    out.push_str(&render_calibrate_fit_contamination(contamination));
     out.push_str("Activation:   not performed; activate with `aub calibrate activate`\n");
     out
 }
@@ -7549,6 +9242,7 @@ fn render_calibrate_fit_multivariate(
 /// under `aub calibrate`.
 fn calibrate_fit_multivariate_json(
     outcome: &crate::calibration::multivariate_fit::MultivariateFitOutcome,
+    contamination: &CalibrateFitContamination,
 ) -> serde_json::Value {
     let candidate = &outcome.candidate;
     serde_json::json!({
@@ -7593,6 +9287,7 @@ fn calibrate_fit_multivariate_json(
                 "reason": ex.reason(),
             })
         }).collect::<Vec<_>>(),
+        "contamination": calibrate_fit_contamination_json(contamination),
         "activated": false,
     })
 }
@@ -7725,15 +9420,17 @@ fn calibrate_lifecycle_state(
     Ok(LifecycleState::Active)
 }
 
-/// The health label of one calibration, for `show` and `history`. The
-/// applicability context mirrors the calibration's own scope, drift has no
-/// recorded finding to consult yet and no review horizon is configured, which
-/// is the same simplification `can-run` documents where it builds the same
-/// inputs: a genuine plan-tier or semantics mismatch still surfaces through
-/// the scope lookup returning nothing for an unfitted tier.
+/// The health label of one calibration, for `show`, `history` and `compare`.
+/// The applicability context mirrors the calibration's own scope and drift has
+/// no recorded finding to consult yet, the same simplification `can-run`
+/// documents where it builds the same inputs: a genuine plan-tier or semantics
+/// mismatch still surfaces through the scope lookup returning nothing for an
+/// unfitted tier. The review instant is the one spend and can-run judge by
+/// (`aub-ov2f`), so no surface labels `current` what another refuses.
 fn calibrate_health_label(
     conn: &rusqlite::Connection,
     calibration: &crate::store::calibration::WindowCalibration,
+    review_after: MonotonicDuration,
     now: UtcTimestamp,
 ) -> Result<String, Error> {
     use crate::calibration::health::{
@@ -7758,7 +9455,10 @@ fn calibrate_health_label(
             calibration.cost_model_id(),
         )?,
         drift: None,
-        review_due_at: None,
+        review_due_at: Some(crate::store::calibration::review_due_at(
+            calibration,
+            review_after,
+        )),
     };
     Ok(compute_health(&inputs, now).label().to_string())
 }
@@ -7796,6 +9496,7 @@ fn calibrate_cost_model_coverage(
 fn calibrate_show_entry_for(
     conn: &rusqlite::Connection,
     calibration: &crate::store::calibration::WindowCalibration,
+    review_after: MonotonicDuration,
     now: UtcTimestamp,
     is_active: bool,
 ) -> Result<CalibrateShowEntry, Error> {
@@ -7833,7 +9534,7 @@ fn calibrate_show_entry_for(
         activation_policy_version: calibration.activation_policy_version().to_string(),
         aub_version: calibration.aub_version().to_string(),
         source_revision: calibration.source_revision().to_string(),
-        health_label: calibrate_health_label(conn, calibration, now)?,
+        health_label: calibrate_health_label(conn, calibration, review_after, now)?,
         is_active,
     })
 }
@@ -7842,19 +9543,63 @@ fn calibrate_show_entry_for(
 /// one entry per scope, ordered by calibration id.
 pub(crate) fn assemble_calibrate_show(
     conn: &rusqlite::Connection,
+    review_after: MonotonicDuration,
     now: UtcTimestamp,
 ) -> Result<CalibrateShowReport, Error> {
     let mut entries = Vec::new();
+    let mut per_kind_entries = Vec::new();
     for scope in crate::store::calibration::fitted_calibration_scopes(conn)? {
-        if let Some(calibration) = crate::store::calibration::load_active_at(conn, &scope, now)? {
-            entries.push(calibrate_show_entry_for(conn, &calibration, now, true)?);
+        match crate::store::calibration::load_active_at(conn, &scope, now)? {
+            None => {}
+            Some(crate::store::calibration::ActiveCalibration::Scalar(calibration)) => {
+                entries.push(calibrate_show_entry_for(
+                    conn,
+                    &calibration,
+                    review_after,
+                    now,
+                    true,
+                )?);
+            }
+            Some(crate::store::calibration::ActiveCalibration::PerKind(calibration)) => {
+                per_kind_entries.push(calibrate_per_kind_entry(
+                    conn,
+                    &calibration,
+                    review_after,
+                    now,
+                )?);
+            }
         }
     }
     entries.sort_by(|left, right| left.calibration_id.cmp(&right.calibration_id));
+    per_kind_entries
+        .sort_by(|left, right| left.result.calibration_id.cmp(&right.result.calibration_id));
     Ok(CalibrateShowReport {
         metadata: ReportMetadata::new(now, now, calibrate_ledger_generation(conn), None),
         entries,
+        per_kind_entries,
     })
+}
+
+/// The resolved `calibration.review_after`, for the calibrate reports that
+/// label health and otherwise read no configuration.
+fn resolved_calibration_review_after() -> Result<MonotonicDuration, Error> {
+    calibration_review_after_from(&crate::config::RealEnv)
+}
+
+/// [`resolved_calibration_review_after`] against a given environment, which
+/// names the configuration file and may override the key itself.
+fn calibration_review_after_from(
+    env: &dyn crate::config::EnvSource,
+) -> Result<MonotonicDuration, Error> {
+    let file_path = resolve_config_file_path(None, env);
+    let file_contents = std::fs::read_to_string(&file_path).ok();
+    let (config, _provenance) = crate::config::resolve(
+        &crate::config::Overrides::new(),
+        env,
+        file_contents.as_deref(),
+        &file_path,
+    )?;
+    Ok(config.calibration.review_after)
 }
 
 fn calibrate_show_command(clock: &impl Clock, invocation: &Invocation) -> Result<(), Error> {
@@ -7863,9 +9608,10 @@ fn calibrate_show_command(clock: &impl Clock, invocation: &Invocation) -> Result
             "unknown argument: {extra}; run aub calibrate show with no arguments"
         )));
     }
+    let review_after = resolved_calibration_review_after()?;
     let conn = open_ledger(clock)?;
     let now = clock.now();
-    let report = assemble_calibrate_show(&conn, now)?;
+    let report = assemble_calibrate_show(&conn, review_after, now)?;
     match invocation.format {
         OutputFormat::Text => println!("{}", render_calibrate_show_report(&report)),
         OutputFormat::Json => println!("{}", calibrate_show_json(&report, RunId::new(now))),
@@ -7878,23 +9624,14 @@ fn calibrate_show_command(clock: &impl Clock, invocation: &Invocation) -> Result
 /// order.
 pub(crate) fn assemble_calibrate_history(
     conn: &rusqlite::Connection,
+    review_after: MonotonicDuration,
     now: UtcTimestamp,
 ) -> Result<CalibrateHistoryReport, Error> {
     let mut entries = Vec::new();
     for calibration in crate::store::calibration::list_all_results(conn)? {
         let mut events = Vec::new();
         for event in crate::store::calibration::activation_events_for(conn, calibration.id())? {
-            let kind_label = match event.kind {
-                crate::store::calibration::CalibrationEventKind::Activation => "activation",
-                crate::store::calibration::CalibrationEventKind::Supersession => "supersession",
-            };
-            events.push(CalibrateLifecycleEventView {
-                kind_label: kind_label.to_string(),
-                event_at_nanos: event.event_at.unix_nanos(),
-                actor: event.actor.as_str().to_string(),
-                activation_policy_version: event.activation_policy_version.clone(),
-                supersedes: event.supersedes.map(|id| id.as_str().to_string()),
-            });
+            events.push(calibrate_lifecycle_event_view(event));
         }
         entries.push(CalibrateHistoryEntry {
             calibration_id: calibration.id().as_str().to_string(),
@@ -7906,13 +9643,19 @@ pub(crate) fn assemble_calibrate_history(
             uncertainty_low_micros_per_point: calibration.uncertainty().lower().micros_per_point(),
             uncertainty_high_micros_per_point: calibration.uncertainty().upper().micros_per_point(),
             fit_timestamp_nanos: calibration.fit_timestamp().unix_nanos(),
-            health_label: calibrate_health_label(conn, &calibration, now)?,
+            health_label: calibrate_health_label(conn, &calibration, review_after, now)?,
             events,
         });
     }
+    let per_kind_entries =
+        crate::store::calibration_multivariate_result::list_all_multivariate_results(conn)?
+            .iter()
+            .map(|result| calibrate_per_kind_entry(conn, result, review_after, now))
+            .collect::<Result<Vec<_>, Error>>()?;
     Ok(CalibrateHistoryReport {
         metadata: ReportMetadata::new(now, now, calibrate_ledger_generation(conn), None),
         entries,
+        per_kind_entries,
     })
 }
 
@@ -7922,9 +9665,10 @@ fn calibrate_history_command(clock: &impl Clock, invocation: &Invocation) -> Res
             "unknown argument: {extra}; run aub calibrate history with no arguments"
         )));
     }
+    let review_after = resolved_calibration_review_after()?;
     let conn = open_ledger(clock)?;
     let now = clock.now();
-    let report = assemble_calibrate_history(&conn, now)?;
+    let report = assemble_calibrate_history(&conn, review_after, now)?;
     match invocation.format {
         OutputFormat::Text => println!("{}", render_calibrate_history_report(&report)),
         OutputFormat::Json => println!("{}", calibrate_history_json(&report, RunId::new(now))),
@@ -7932,21 +9676,136 @@ fn calibrate_history_command(clock: &impl Clock, invocation: &Invocation) -> Res
     Ok(())
 }
 
-/// Loads one calibration result by its semantic id, or explains which id is
-/// missing.
+fn calibrate_lifecycle_event_view(
+    event: crate::store::calibration::ActivationEvent,
+) -> CalibrateLifecycleEventView {
+    let kind_label = match event.kind {
+        crate::store::calibration::CalibrationEventKind::Activation => "activation",
+        crate::store::calibration::CalibrationEventKind::Supersession => "supersession",
+    };
+    CalibrateLifecycleEventView {
+        kind_label: kind_label.to_string(),
+        event_at_nanos: event.event_at.unix_nanos(),
+        actor: event.actor.as_str().to_string(),
+        activation_policy_version: event.activation_policy_version,
+        supersedes: event.supersedes.map(|id| id.as_str().to_string()),
+    }
+}
+
+/// A per-kind result in the shape every calibrate report shows it.
+fn calibrate_per_kind_result_view(
+    result: &crate::store::calibration_multivariate_result::MultivariateCalibration,
+) -> crate::report::CalibratePerKindResultView {
+    crate::report::CalibratePerKindResultView {
+        calibration_id: result.id.as_str().to_string(),
+        candidate_id: result.candidate.as_str().to_string(),
+        experiment_id: result.experiment.as_str().to_string(),
+        provider: result.provider.as_str().to_string(),
+        plan_tier: result.plan_tier.as_str().to_string(),
+        window_semantic_key: result.window_semantic_key.as_str().to_string(),
+        coefficients: result
+            .coefficients
+            .iter()
+            .map(|c| crate::report::CalibrateKindCoefficientView {
+                kind_label: c.kind.label().to_string(),
+                estimate_micro_ppm_per_token: c.estimate_micro_ppm_per_token,
+                std_error_micro_ppm_per_token: c.std_error_micro_ppm_per_token,
+                interval_low_micro_ppm_per_token: c.interval_low_micro_ppm_per_token,
+                interval_high_micro_ppm_per_token: c.interval_high_micro_ppm_per_token,
+            })
+            .collect(),
+        condition_number_micros: result.condition_number.micros(),
+        condition_number_threshold_micros: result.condition_number_threshold.micros(),
+        fit_residual_ppm: result.fit_residual.get(),
+        held_out_residual_ppm: result.held_out_residual.get(),
+        validation_observations: result.validation_observations,
+        sample_count: result.sample_count,
+        statistical_method: result.statistical_method.clone(),
+        statistical_parameters: result.statistical_parameters.clone(),
+        phase_design: result.phase_design.clone(),
+        validation_method: result.validation_method.clone(),
+        validation_version: result.validation_version.clone(),
+        inputs_digest_hex: format!("{:016x}", result.inputs.digest()),
+        inputs_count: result.inputs.count(),
+        fitting_evidence_digest_hex: format!("{:016x}", result.fitting_evidence.as_u64()),
+        validation_evidence_digest_hex: format!("{:016x}", result.validation_evidence.as_u64()),
+        fit_timestamp_nanos: result.fit_timestamp.unix_nanos(),
+        activation_policy_version: result.activation_policy_version.clone(),
+        aub_version: result.aub_version.clone(),
+        source_revision: result.source_revision.clone(),
+    }
+}
+
+/// One per-kind calibration with its lifecycle events and health. Its health
+/// is decided by its lifecycle and its review instant: applicability is judged
+/// against the calibration's own scope here exactly as `calibrate_health_label`
+/// does for a scalar one, no drift finding is consulted for either, and a
+/// per-kind result references no cost model whose supersession could retire
+/// it.
+fn calibrate_per_kind_entry(
+    conn: &rusqlite::Connection,
+    result: &crate::store::calibration_multivariate_result::MultivariateCalibration,
+    review_after: MonotonicDuration,
+    now: UtcTimestamp,
+) -> Result<crate::report::CalibratePerKindEntry, Error> {
+    use crate::calibration::health::LifecycleState;
+    let events: Vec<CalibrateLifecycleEventView> =
+        crate::store::calibration_multivariate_result::multivariate_activation_events_for(
+            conn, &result.id,
+        )?
+        .into_iter()
+        .map(calibrate_lifecycle_event_view)
+        .collect();
+    let state = if events.is_empty() {
+        LifecycleState::NeverActivated
+    } else if crate::store::calibration_multivariate_result::is_multivariate_superseded(
+        conn, &result.id,
+    )? {
+        LifecycleState::Superseded
+    } else {
+        LifecycleState::Active
+    };
+    let health = crate::calibration::health::compute_per_kind_health(
+        state,
+        None,
+        Some(crate::calibration::health::review_instant(
+            result.fit_timestamp,
+            review_after,
+        )),
+        now,
+    );
+    Ok(crate::report::CalibratePerKindEntry {
+        result: calibrate_per_kind_result_view(result),
+        health_label: health.label().to_string(),
+        is_active: state == LifecycleState::Active,
+        events,
+    })
+}
+
+/// Loads one scalar calibration result by its semantic id, or explains which
+/// id is missing. A per-kind id is refused by name: the readers of this
+/// function compare credits-per-point coefficients, which it has none of.
 fn calibrate_load_result(
     conn: &rusqlite::Connection,
     id: &str,
 ) -> Result<crate::store::calibration::WindowCalibration, Error> {
-    crate::store::calibration::load_result(
+    let calibration_id = crate::domain::provenance::WindowCalibrationId::new(id);
+    if let Some(calibration) = crate::store::calibration::load_result(conn, &calibration_id)? {
+        return Ok(calibration);
+    }
+    if crate::store::calibration_multivariate_result::load_multivariate_result(
         conn,
-        &crate::domain::provenance::WindowCalibrationId::new(id),
+        &calibration_id,
     )?
-    .ok_or_else(|| {
-        Error::Usage(format!(
-            "no calibration '{id}'; list them with `aub calibrate history`"
-        ))
-    })
+    .is_some()
+    {
+        return Err(Error::Usage(format!(
+            "calibration '{id}' is per-kind and has no credits-per-point coefficient to compare; read its coefficients with `aub calibrate history`"
+        )));
+    }
+    Err(Error::Usage(format!(
+        "no calibration '{id}'; list them with `aub calibrate history`"
+    )))
 }
 
 /// Assembles the `calibrate compare` report: the percentage difference
@@ -7956,6 +9815,7 @@ pub(crate) fn assemble_calibrate_compare(
     conn: &rusqlite::Connection,
     candidate_id: &str,
     active_id: &str,
+    review_after: MonotonicDuration,
     now: UtcTimestamp,
 ) -> Result<CalibrateCompareReport, Error> {
     let candidate = calibrate_load_result(conn, candidate_id)?;
@@ -7986,7 +9846,7 @@ pub(crate) fn assemble_calibrate_compare(
         active_fit_residual_micros: active.fit_residual().micros(),
         active_uncertainty_low_micros_per_point: active.uncertainty().lower().micros_per_point(),
         active_uncertainty_high_micros_per_point: active.uncertainty().upper().micros_per_point(),
-        candidate_health_label: calibrate_health_label(conn, &candidate, now)?,
+        candidate_health_label: calibrate_health_label(conn, &candidate, review_after, now)?,
         candidate_is_active,
     })
 }
@@ -8004,9 +9864,10 @@ fn calibrate_compare_command(clock: &impl Clock, invocation: &Invocation) -> Res
     if let Some(extra) = invocation.rest.get(3) {
         return Err(Error::Usage(format!("unknown argument: {extra}; {usage}")));
     }
+    let review_after = resolved_calibration_review_after()?;
     let conn = open_ledger(clock)?;
     let now = clock.now();
-    let report = assemble_calibrate_compare(&conn, candidate, active, now)?;
+    let report = assemble_calibrate_compare(&conn, candidate, active, review_after, now)?;
     match invocation.format {
         OutputFormat::Text => println!("{}", render_calibrate_compare_report(&report)),
         OutputFormat::Json => println!("{}", calibrate_compare_json(&report, RunId::new(now))),
@@ -8092,14 +9953,21 @@ fn calibrate_split_evidence(raw: &str) -> Vec<String> {
         .collect()
 }
 
+/// What `calibrate promote` recorded, in the shape its candidate had.
+pub(crate) enum CalibratePromoteOutcome {
+    Scalar(crate::report::CalibratePromoteReport),
+    PerKind(crate::report::CalibratePerKindPromoteReport),
+}
+
 /// The testable core of `calibrate promote`: records a result from a fitted
-/// candidate and never activates it (invariant 14).
+/// candidate and never activates it (invariant 14). A joint candidate becomes
+/// a per-kind result; its coefficients are never reduced to one scalar.
 pub(crate) fn calibrate_promote_validated(
     conn: &mut rusqlite::Connection,
     args: &CalibratePromoteArgs,
     clock: &impl Clock,
     now: UtcTimestamp,
-) -> Result<crate::report::CalibratePromoteReport, Error> {
+) -> Result<CalibratePromoteOutcome, Error> {
     let candidate_id = crate::store::calibration::CandidateId::new(&args.candidate_id);
     let training: std::collections::BTreeSet<crate::domain::provenance::EvidenceId> = args
         .training
@@ -8117,37 +9985,68 @@ pub(crate) fn calibrate_promote_validated(
         validation: &validation,
         activation_policy_version: &args.policy_version,
     };
+    let joint = crate::store::calibration_multivariate::load_multivariate_candidate(
+        conn,
+        &crate::store::calibration_multivariate::MultivariateCandidateId::new(&args.candidate_id),
+    )?;
+    if joint.is_some() {
+        let result = crate::calibration::multivariate_fit::promote_multivariate_candidate(
+            conn, &promotion, clock,
+        )?;
+        return Ok(CalibratePromoteOutcome::PerKind(
+            crate::report::CalibratePerKindPromoteReport {
+                metadata: ReportMetadata::new(now, now, calibrate_ledger_generation(conn), None),
+                result: calibrate_per_kind_result_view(&result),
+            },
+        ));
+    }
     let promoted = crate::calibration::fitter::promote_candidate(conn, &promotion, clock)?;
-    Ok(crate::report::CalibratePromoteReport {
-        metadata: ReportMetadata::new(now, now, calibrate_ledger_generation(conn), None),
-        result_id: promoted.result_id,
-        candidate_id: promoted.candidate_id,
-        experiment_id: promoted.experiment_id,
-        provider: promoted.provider,
-        plan_tier: promoted.plan_tier,
-        window_semantic_key: promoted.window_semantic_key,
-        fitted_micros_per_point: promoted.fitted_micros_per_point,
-        fit_residual_micros: promoted.fit_residual_micros,
-        held_out_residual_micros: promoted.held_out_residual_micros,
-        validation_observations: promoted.validation_observations,
-        fitting_evidence_digest_hex: promoted.fitting_evidence_digest_hex,
-        validation_evidence_digest_hex: promoted.validation_evidence_digest_hex,
-        validation_method: promoted.validation_method,
-        validation_version: promoted.validation_version,
-        activation_policy_version: promoted.activation_policy_version,
-        uncertainty_low_micros_per_point: promoted.uncertainty_low_micros_per_point,
-        uncertainty_high_micros_per_point: promoted.uncertainty_high_micros_per_point,
-    })
+    Ok(CalibratePromoteOutcome::Scalar(
+        crate::report::CalibratePromoteReport {
+            metadata: ReportMetadata::new(now, now, calibrate_ledger_generation(conn), None),
+            result_id: promoted.result_id,
+            candidate_id: promoted.candidate_id,
+            experiment_id: promoted.experiment_id,
+            provider: promoted.provider,
+            plan_tier: promoted.plan_tier,
+            window_semantic_key: promoted.window_semantic_key,
+            fitted_micros_per_point: promoted.fitted_micros_per_point,
+            fit_residual_micros: promoted.fit_residual_micros,
+            held_out_residual_micros: promoted.held_out_residual_micros,
+            validation_observations: promoted.validation_observations,
+            fitting_evidence_digest_hex: promoted.fitting_evidence_digest_hex,
+            validation_evidence_digest_hex: promoted.validation_evidence_digest_hex,
+            validation_method: promoted.validation_method,
+            validation_version: promoted.validation_version,
+            activation_policy_version: promoted.activation_policy_version,
+            uncertainty_low_micros_per_point: promoted.uncertainty_low_micros_per_point,
+            uncertainty_high_micros_per_point: promoted.uncertainty_high_micros_per_point,
+        },
+    ))
 }
 
 fn calibrate_promote_command(clock: &impl Clock, invocation: &Invocation) -> Result<(), Error> {
     let args = calibrate_parse_promote(&invocation.rest[1..])?;
     let mut conn = open_ledger(clock)?;
     let now = clock.now();
-    let report = calibrate_promote_validated(&mut conn, &args, clock, now)?;
-    match invocation.format {
-        OutputFormat::Text => print!("{}", render_calibrate_promote_report(&report)),
-        OutputFormat::Json => println!("{}", calibrate_promote_json(&report, RunId::new(now))),
+    match (
+        calibrate_promote_validated(&mut conn, &args, clock, now)?,
+        invocation.format,
+    ) {
+        (CalibratePromoteOutcome::Scalar(report), OutputFormat::Text) => {
+            print!("{}", render_calibrate_promote_report(&report));
+        }
+        (CalibratePromoteOutcome::Scalar(report), OutputFormat::Json) => {
+            println!("{}", calibrate_promote_json(&report, RunId::new(now)));
+        }
+        (CalibratePromoteOutcome::PerKind(report), OutputFormat::Text) => print!(
+            "{}",
+            crate::presentation::render::render_calibrate_per_kind_promote_report(&report)
+        ),
+        (CalibratePromoteOutcome::PerKind(report), OutputFormat::Json) => println!(
+            "{}",
+            crate::presentation::json::calibrate_per_kind_promote_json(&report, RunId::new(now))
+        ),
     }
     Ok(())
 }
@@ -8158,6 +10057,11 @@ fn calibrate_promote_command(clock: &impl Clock, invocation: &Invocation) -> Res
 /// of its own by design, so every caller names the bounds it judges under.
 const CALIBRATE_ACTIVATE_DEFAULT_MAX_RESIDUAL_MICROS: i64 = 100_000;
 const CALIBRATE_ACTIVATE_DEFAULT_MAX_CONDITION_MICROS: i64 = 30_000_000;
+/// The default bound on a per-kind result's held-out residual: one percentage
+/// point of quota, the resolution the providers this binary reads report
+/// usage at, so a residual under it is indistinguishable from the meter's own
+/// rounding.
+const CALIBRATE_ACTIVATE_DEFAULT_MAX_RESIDUAL_PPM: i32 = 10_000;
 
 #[derive(Debug)]
 pub(crate) struct CalibrateActivateArgs {
@@ -8167,11 +10071,12 @@ pub(crate) struct CalibrateActivateArgs {
     pub(crate) training: Vec<String>,
     pub(crate) validation: Vec<String>,
     pub(crate) max_residual_micros: i64,
+    pub(crate) max_residual_ppm: i32,
     pub(crate) max_condition_micros: i64,
 }
 
 fn calibrate_parse_activate(rest: &[String]) -> Result<CalibrateActivateArgs, Error> {
-    let usage = "calibrate activate requires ID [--actor NAME] [--training E,...] [--validation E,...] [--policy-version V] [--max-residual-micros N] [--max-condition-micros N]";
+    let usage = "calibrate activate requires ID [--actor NAME] [--training E,...] [--validation E,...] [--policy-version V] [--max-residual-micros N] [--max-residual-ppm N] [--max-condition-micros N]";
     let mut args = CalibrateActivateArgs {
         calibration_id: String::new(),
         actor: "operator".to_string(),
@@ -8179,6 +10084,7 @@ fn calibrate_parse_activate(rest: &[String]) -> Result<CalibrateActivateArgs, Er
         training: Vec::new(),
         validation: Vec::new(),
         max_residual_micros: CALIBRATE_ACTIVATE_DEFAULT_MAX_RESIDUAL_MICROS,
+        max_residual_ppm: CALIBRATE_ACTIVATE_DEFAULT_MAX_RESIDUAL_PPM,
         max_condition_micros: CALIBRATE_ACTIVATE_DEFAULT_MAX_CONDITION_MICROS,
     };
     let mut rest = rest.iter();
@@ -8240,6 +10146,11 @@ fn calibrate_parse_activate(rest: &[String]) -> Result<CalibrateActivateArgs, Er
                     "--max-residual-micros must be an integer number of micro-credits, got {value:?}"
                 ))
             })?;
+        } else if arg == "--max-residual-ppm" {
+            let raw = calibrate_next_arg(&mut rest, "--max-residual-ppm")?;
+            args.max_residual_ppm = calibrate_parse_residual_ppm(&raw)?;
+        } else if let Some(value) = arg.strip_prefix("--max-residual-ppm=") {
+            args.max_residual_ppm = calibrate_parse_residual_ppm(value)?;
         } else if arg == "--max-condition-micros" {
             let raw = calibrate_next_arg(&mut rest, "--max-condition-micros")?;
             args.max_condition_micros = raw.parse().map_err(|_| {
@@ -8283,21 +10194,55 @@ fn calibrate_parse_activate(rest: &[String]) -> Result<CalibrateActivateArgs, Er
     Ok(args)
 }
 
+fn calibrate_parse_residual_ppm(raw: &str) -> Result<i32, Error> {
+    raw.parse::<i32>()
+        .ok()
+        .filter(|ppm| crate::domain::quota::QuotaFractionPpm::new(*ppm).is_some())
+        .ok_or_else(|| {
+            Error::Usage(format!(
+                "--max-residual-ppm must be an integer from 0 to 1000000 parts per million of quota, got {raw:?}"
+            ))
+        })
+}
+
+/// The activation policy `calibrate activate` judges under, for either shape:
+/// the credit residual bound a scalar result is read against, the quota bound
+/// a per-kind result is read against, and the condition bound both share.
+fn calibrate_activation_policy(
+    args: &CalibrateActivateArgs,
+    policy_version: String,
+) -> Result<crate::calibration::activation::ActivationPolicy, Error> {
+    let quota_bound = crate::domain::quota::QuotaFractionPpm::new(args.max_residual_ppm)
+        .ok_or_else(|| {
+            Error::Usage(format!(
+                "--max-residual-ppm {} is not a fraction of the quota",
+                args.max_residual_ppm
+            ))
+        })?;
+    Ok(crate::calibration::activation::ActivationPolicy::new(
+        policy_version,
+        crate::domain::credits::Credits::from_micros(args.max_residual_micros),
+        crate::store::calibration::ConditionNumber::from_micros(args.max_condition_micros),
+    )
+    .map_err(|refusal| Error::Usage(format!("invalid activation policy: {refusal}")))?
+    .with_max_quota_residual(quota_bound))
+}
+
 /// Performs the explicit activation `calibrate activate` names: the request
 /// judges exactly the evidence the result recorded (same digests), over
 /// disjoint training and validation sets, with the recorded held-out
 /// residual and condition number inside the stated policy bounds. Any failure
 /// refuses before anything is written, through the store's typed refusal.
 ///
-/// Contamination is presented as clean because the fitter already rejects
-/// contaminated series at fit time; re-evaluating contamination from the
-/// ledger at activation time is later work, recorded on the bead.
+/// A result fitted from a controlled run is refused when that run is
+/// contaminated, judged from the ledger at activation time by the same
+/// verdict `calibrate fit` reports: nothing at fit time rejects a contaminated
+/// series, so this is where the verdict is enforced.
 pub(crate) fn calibrate_activate_validated(
     conn: &mut rusqlite::Connection,
     args: &CalibrateActivateArgs,
     now: UtcTimestamp,
 ) -> Result<CalibrateActivateReport, Error> {
-    use crate::domain::credits::Credits;
     let id = crate::domain::provenance::WindowCalibrationId::new(&args.calibration_id);
     let calibration = crate::store::calibration::load_result(conn, &id)?.ok_or_else(|| {
         Error::Usage(format!(
@@ -8321,13 +10266,14 @@ pub(crate) fn calibrate_activate_validated(
         .policy_version
         .clone()
         .unwrap_or_else(|| calibration.activation_policy_version().to_string());
-    let policy = crate::calibration::activation::ActivationPolicy::new(
-        policy_version.clone(),
-        Credits::from_micros(args.max_residual_micros),
-        crate::store::calibration::ConditionNumber::from_micros(args.max_condition_micros),
-    )
-    .map_err(|refusal| Error::Usage(format!("invalid activation policy: {refusal}")))?;
-    let verdict = crate::calibration::contamination::ContaminationVerdict::clean();
+    let policy = calibrate_activation_policy(args, policy_version.clone())?;
+    let sources = crate::store::calibration::source_experiments(conn, &id)?
+        .into_iter()
+        .map(|experiment| {
+            crate::store::calibration_controlled::ControlledExperimentId::new(experiment.as_str())
+        })
+        .collect::<Vec<_>>();
+    let verdict = calibrate_activate_source_contamination(conn, &sources, now)?;
     let request = crate::calibration::activation::ActivationRequest {
         actor: &actor,
         policy: &policy,
@@ -8335,12 +10281,7 @@ pub(crate) fn calibrate_activate_validated(
         validation: &validation,
         contamination: &verdict,
     };
-    let scope = calibration.scope();
-    let supersedes = match crate::store::calibration::load_active_at(conn, &scope, now)? {
-        None => None,
-        Some(current) if current.id().as_str() == args.calibration_id => None,
-        Some(current) => Some(current.id().clone()),
-    };
+    let supersedes = calibrate_activation_predecessor(conn, &calibration.scope(), &id, now)?;
     crate::store::calibration::activate(conn, &id, now, supersedes.as_ref(), &request)?;
     Ok(CalibrateActivateReport {
         metadata: ReportMetadata::new(now, now, calibrate_ledger_generation(conn), None),
@@ -8361,10 +10302,132 @@ pub(crate) fn calibrate_activate_validated(
     })
 }
 
+/// The calibration a new activation in `scope` must name as its predecessor:
+/// whichever is active there now, of either shape, unless it is the one
+/// being activated.
+fn calibrate_activation_predecessor(
+    conn: &rusqlite::Connection,
+    scope: &crate::store::calibration::CalibrationScope,
+    id: &crate::domain::provenance::WindowCalibrationId,
+    now: UtcTimestamp,
+) -> Result<Option<crate::domain::provenance::WindowCalibrationId>, Error> {
+    Ok(
+        match crate::store::calibration::load_active_at(conn, scope, now)? {
+            None => None,
+            Some(current) if current.id() == id => None,
+            Some(current) => Some(current.id().clone()),
+        },
+    )
+}
+
+/// The explicit activation of a per-kind result: the same evidence, policy,
+/// contamination and predecessor rules as a scalar one, with the held-out
+/// residual judged against the quota bound in the unit it was recorded in.
+pub(crate) fn calibrate_activate_per_kind_validated(
+    conn: &mut rusqlite::Connection,
+    args: &CalibrateActivateArgs,
+    result: &crate::store::calibration_multivariate_result::MultivariateCalibration,
+    now: UtcTimestamp,
+) -> Result<crate::report::CalibratePerKindActivateReport, Error> {
+    let training: std::collections::BTreeSet<crate::domain::provenance::EvidenceId> = args
+        .training
+        .iter()
+        .map(crate::domain::provenance::EvidenceId::new)
+        .collect();
+    let validation: std::collections::BTreeSet<crate::domain::provenance::EvidenceId> = args
+        .validation
+        .iter()
+        .map(crate::domain::provenance::EvidenceId::new)
+        .collect();
+    let actor = crate::calibration::activation::ActivationActor::new(&args.actor)
+        .map_err(|refusal| Error::Usage(format!("invalid --actor: {refusal}")))?;
+    let policy_version = args
+        .policy_version
+        .clone()
+        .unwrap_or_else(|| result.activation_policy_version.clone());
+    let policy = calibrate_activation_policy(args, policy_version.clone())?;
+    let verdict = calibrate_activate_source_contamination(
+        conn,
+        std::slice::from_ref(&result.experiment),
+        now,
+    )?;
+    let request = crate::calibration::activation::ActivationRequest {
+        actor: &actor,
+        policy: &policy,
+        training: &training,
+        validation: &validation,
+        contamination: &verdict,
+    };
+    let supersedes = calibrate_activation_predecessor(conn, &result.scope(), &result.id, now)?;
+    crate::store::calibration_multivariate_result::activate_multivariate(
+        conn,
+        &result.id,
+        now,
+        supersedes.as_ref(),
+        &request,
+    )?;
+    Ok(crate::report::CalibratePerKindActivateReport {
+        metadata: ReportMetadata::new(now, now, calibrate_ledger_generation(conn), None),
+        result: calibrate_per_kind_result_view(result),
+        supersedes: supersedes.map(|id| id.as_str().to_string()),
+        actor: args.actor.clone(),
+        activation_policy_version: policy_version,
+        event_at_nanos: now.unix_nanos(),
+    })
+}
+
+/// The contamination verdict standing against a result: every source
+/// experiment that is a controlled run is evaluated, and one whose verdict
+/// refuses activation is refused through the store's contaminated-run
+/// refusal. An experiment-table source records no exclusivity premise and no
+/// thresholds, so it contributes no finding.
+fn calibrate_activate_source_contamination(
+    conn: &rusqlite::Connection,
+    sources: &[crate::store::calibration_controlled::ControlledExperimentId],
+    now: UtcTimestamp,
+) -> Result<crate::calibration::contamination::ContaminationVerdict, Error> {
+    let mut standing = crate::calibration::contamination::ContaminationVerdict::clean();
+    for experiment in sources {
+        let Some(run) =
+            crate::store::calibration_controlled::load_by_experiment_id(conn, experiment)?
+        else {
+            continue;
+        };
+        let verdict =
+            crate::calibration::fitter::evaluate_controlled_run_contamination(conn, &run, now)?;
+        if contamination_refuses_activation(&verdict) {
+            crate::calibration::fitter::refuse_contaminated_controlled_run(conn, &run, now)?;
+            standing = verdict;
+        }
+    }
+    Ok(standing)
+}
+
 fn calibrate_activate_command(clock: &impl Clock, invocation: &Invocation) -> Result<(), Error> {
     let args = calibrate_parse_activate(&invocation.rest[1..])?;
     let mut conn = open_ledger(clock)?;
     let now = clock.now();
+    let per_kind = crate::store::calibration_multivariate_result::load_multivariate_result(
+        &conn,
+        &crate::domain::provenance::WindowCalibrationId::new(&args.calibration_id),
+    )?;
+    if let Some(result) = per_kind {
+        let report = calibrate_activate_per_kind_validated(&mut conn, &args, &result, now)?;
+        match invocation.format {
+            OutputFormat::Text => println!(
+                "{}",
+                crate::presentation::render::render_calibrate_per_kind_activate_report(&report)
+            ),
+            OutputFormat::Json => println!(
+                "{}",
+                crate::presentation::json::calibrate_per_kind_activate_json(
+                    &report,
+                    RunId::new(now)
+                )
+            ),
+        }
+        return Ok(());
+    }
     let report = calibrate_activate_validated(&mut conn, &args, now)?;
     match invocation.format {
         OutputFormat::Text => println!("{}", render_calibrate_activate_report(&report)),
@@ -8373,19 +10436,51 @@ fn calibrate_activate_command(clock: &impl Clock, invocation: &Invocation) -> Re
     Ok(())
 }
 
-/// The `aub ingest transcripts` progress line's exact wording (`aub-va6s`),
-/// factored out so its format is a golden test target independent of
-/// actually running a pass long enough to trigger one.
+/// The `aub ingest transcripts` progress line's exact wording (`aub-va6s`,
+/// `aub-4qk2`), factored out so each phase's format is a golden test target
+/// independent of actually running a pass long enough to trigger one. The
+/// phase word leads, and a rate prints only when its phase measured one,
+/// always with its unit.
 fn format_ingest_progress_line(progress: &crate::ingest::IngestProgress) -> String {
-    format!(
-        "ingest transcripts: progress files={}/{} sessions={} events={} elapsed={}s rate={:.1}/s",
-        progress.files_done,
-        progress.files_total,
-        progress.sessions_written,
-        progress.events_written,
-        progress.elapsed.as_nanos() / 1_000_000_000,
-        progress.rate_events_per_sec,
-    )
+    use crate::ingest::IngestProgress;
+    let seconds =
+        |elapsed: crate::domain::time::MonotonicDuration| elapsed.as_nanos() / 1_000_000_000;
+    let rate = |rate: Option<f64>, unit: &str| {
+        rate.map(|rate| format!(" rate={rate:.1} {unit}"))
+            .unwrap_or_default()
+    };
+    match *progress {
+        IngestProgress::Scanning {
+            files_done,
+            files_total,
+            events_parsed,
+            elapsed,
+            rate_files_per_sec,
+        } => format!(
+            "ingest transcripts: scanning files={files_done}/{files_total} events={events_parsed} elapsed={}s{}",
+            seconds(elapsed),
+            rate(rate_files_per_sec, "files/s"),
+        ),
+        IngestProgress::Deduplicating {
+            events_parsed,
+            elapsed,
+        } => format!(
+            "ingest transcripts: deduplicating events={events_parsed} elapsed={}s",
+            seconds(elapsed),
+        ),
+        IngestProgress::Writing {
+            batches_done,
+            batches_total,
+            events_written,
+            events_total,
+            elapsed,
+            rate_events_per_sec,
+        } => format!(
+            "ingest transcripts: writing batches={batches_done}/{batches_total} events={events_written}/{events_total} elapsed={}s{}",
+            seconds(elapsed),
+            rate(rate_events_per_sec, "events/s"),
+        ),
+    }
 }
 
 /// `aub ingest transcripts`: explicit transcript ingestion as an operation in
@@ -8456,7 +10551,7 @@ fn ingest_command(clock: &impl Clock, level: Level, invocation: &Invocation) -> 
         &mut progress_sink,
     )?;
     println!(
-        "ingest transcripts: sources={} scanned={} parsed={} skipped={} unreadable={} quarantined={} generation={} batches={} working_directory_changes={}",
+        "ingest transcripts: sources={} scanned={} parsed={} skipped={} unreadable={} quarantined={} generation={} batches={} working_directory_changes={}{}",
         report.sources.join(","),
         report.files_scanned,
         report.files_parsed,
@@ -8466,6 +10561,14 @@ fn ingest_command(clock: &impl Clock, level: Level, invocation: &Invocation) -> 
         report.generation.value(),
         report.batches.len(),
         report.working_directory_changes,
+        if report.layout_rejected.is_empty() {
+            String::new()
+        } else {
+            // A misconfigured layout root made visible (`aub-p07j`): the
+            // distinct dot-named repositories the roots implied, reported once
+            // rather than once per session they touched.
+            format!(" layout_rejected={}", report.layout_rejected.join(","))
+        },
     );
     let outcome = &report.outcome;
     println!(
@@ -8541,10 +10644,10 @@ fn ingest_flags(rest: &[String]) -> Result<crate::ingest::IngestOptions, Error> 
 /// [`crate::store::retention::delete_rebuildable`] derives from the
 /// taxonomy rather than a list declared here. The `sessions` target is not a
 /// sweep: it re-resolves every stored session's project and repository keys
-/// from its stored working directory through the current alias tables
-/// (`aub-4ow0`), rewriting derived keys only and leaving every evidence table
-/// untouched, so a new alias applies to history and not only to sessions
-/// ingested after it.
+/// from its stored working directory through the current alias tables and
+/// `[layout]` roots (`aub-4ow0`, `aub-p07j`), rewriting derived keys only and
+/// leaving every evidence table untouched, so a new alias applies to history
+/// and not only to sessions ingested after it.
 fn rebuild_command(clock: &impl Clock, invocation: &Invocation) -> Result<(), Error> {
     let target_name = invocation.rest.first().cloned().ok_or_else(|| {
         Error::Usage(format!(
@@ -8595,7 +10698,7 @@ fn rebuild_command(clock: &impl Clock, invocation: &Invocation) -> Result<(), Er
 
 /// `aub rebuild sessions`: re-resolves every stored session's project and
 /// repository keys from its stored working directory through the current
-/// `[projects]` and `[repositories]` alias tables. Derived keys only move;
+/// `[projects]` and `[repositories]` alias tables and `[layout]` roots. Derived keys only move;
 /// bounds, run ids and every evidence table stay untouched, so the pass is
 /// idempotent and advances the ledger generation with the rewrite.
 fn rebuild_sessions_command(clock: &impl Clock) -> Result<(), Error> {
@@ -8609,8 +10712,12 @@ fn rebuild_sessions_command(clock: &impl Clock) -> Result<(), Error> {
         &file_path,
     )?;
     let mut conn = open_ledger(clock)?;
-    let outcome =
-        crate::store::session::reresolve_keys(&mut conn, &config.projects, &config.repositories)?;
+    let outcome = crate::store::session::reresolve_keys(
+        &mut conn,
+        &config.projects,
+        &config.repositories,
+        &config.layout,
+    )?;
     println!(
         "rebuild sessions: re-resolved {} sessions generation={}",
         outcome.sessions,
@@ -8731,23 +10838,39 @@ fn task_command(clock: &impl Clock, level: Level, invocation: &Invocation) -> Re
     }
 }
 
-/// Carries the store's tracker-ingest summary across the presentation boundary as
-/// a report model, which is the only shape a renderer is allowed to see.
+/// Carries the store's tracker-ingest summaries across the presentation
+/// boundary as a report model, which is the only shape a renderer is allowed
+/// to see. The four top-level counts are the totals across the trackers that
+/// ingested; each tracker's own outcome travels beside them (`aub-y5q9`).
 fn task_ingest_report(
-    summary: &crate::store::task_event::IngestSummary,
+    trackers: &[crate::report::TaskIngestTrackerReport],
 ) -> crate::report::TaskIngestReport {
-    crate::report::TaskIngestReport {
-        events_inserted: summary.events_inserted,
-        events_already_present: summary.events_already_present,
-        quarantines_inserted: summary.quarantines_inserted,
-        quarantines_already_present: summary.quarantines_already_present,
+    let mut totals = crate::report::TaskIngestReport::default();
+    for tracker in trackers {
+        if let crate::report::TaskIngestTrackerOutcome::Ingested {
+            events_inserted,
+            events_already_present,
+            quarantines_inserted,
+            quarantines_already_present,
+        } = &tracker.outcome
+        {
+            totals.events_inserted += events_inserted;
+            totals.events_already_present += events_already_present;
+            totals.quarantines_inserted += quarantines_inserted;
+            totals.quarantines_already_present += quarantines_already_present;
+        }
     }
+    totals.trackers = trackers.to_vec();
+    totals
 }
 
-/// `aub task ingest`: runs the Beads tracker adapter and reports events
-/// ingested, quarantined and unchanged. The tracker database is opened
-/// read-only and is never written to: `aub` reads task-claim history, it
-/// never manages issues.
+/// `aub task ingest`: runs the Beads tracker adapter over every configured
+/// tracker and reports events ingested, quarantined and unchanged, per
+/// tracker and under each tracker's own source name (`aub-y5q9`). A tracker
+/// database is opened read-only and is never written to: `aub` reads
+/// task-claim history, it never manages issues. A tracker that cannot be
+/// read is reported as failed for that tracker while the others still
+/// ingest; the command's exit class is then the failure's.
 fn task_ingest_command(
     clock: &impl Clock,
     level: Level,
@@ -8780,27 +10903,61 @@ fn task_ingest_command(
         file_contents.as_deref(),
         &file_path,
     )?;
-    let tracker = config.tracker.as_ref().ok_or_else(|| {
-        Error::Usage("no [tracker] source is configured; task ingest has nothing to read".into())
-    })?;
-    let tracker_conn =
-        crate::store::task_event::open_tracker_database(&tracker.path.join("beads.db"))?;
-    let reader = crate::store::task_event::BeadsEventReader::new(&tracker_conn);
+    if config.trackers.is_empty() {
+        return Err(Error::Usage(
+            "no [[trackers]] entry is configured; task ingest has nothing to read".into(),
+        ));
+    }
     let ledger_conn = open_ledger(clock)?;
-    let summary = crate::store::task_event::ingest(
-        &ledger_conn,
-        crate::domain::ids::SourceNamespace::new("beads"),
-        &reader,
-    )?;
+    let mut tracker_reports = Vec::with_capacity(config.trackers.len());
+    let mut failures: Vec<Error> = Vec::new();
+    for tracker in &config.trackers {
+        match ingest_one_tracker(&ledger_conn, tracker) {
+            Ok(summary) => {
+                tracker_reports.push(crate::report::TaskIngestTrackerReport {
+                    name: tracker.name.clone(),
+                    outcome: crate::report::TaskIngestTrackerOutcome::Ingested {
+                        events_inserted: summary.events_inserted,
+                        events_already_present: summary.events_already_present,
+                        quarantines_inserted: summary.quarantines_inserted,
+                        quarantines_already_present: summary.quarantines_already_present,
+                    },
+                });
+            }
+            Err(error) => {
+                tracker_reports.push(crate::report::TaskIngestTrackerReport {
+                    name: tracker.name.clone(),
+                    outcome: crate::report::TaskIngestTrackerOutcome::Failed(error.to_string()),
+                });
+                failures.push(error);
+            }
+        }
+    }
+    let report = task_ingest_report(&tracker_reports);
 
     match invocation.format {
-        OutputFormat::Text => println!(
-            "task ingest: events_inserted={} events_already_present={} quarantines_inserted={} quarantines_already_present={}",
-            summary.events_inserted,
-            summary.events_already_present,
-            summary.quarantines_inserted,
-            summary.quarantines_already_present,
-        ),
+        OutputFormat::Text => {
+            for tracker in &report.trackers {
+                match &tracker.outcome {
+                    crate::report::TaskIngestTrackerOutcome::Ingested {
+                        events_inserted,
+                        events_already_present,
+                        quarantines_inserted,
+                        quarantines_already_present,
+                    } => println!(
+                        "task ingest {}: events_inserted={} events_already_present={} quarantines_inserted={} quarantines_already_present={}",
+                        tracker.name,
+                        events_inserted,
+                        events_already_present,
+                        quarantines_inserted,
+                        quarantines_already_present,
+                    ),
+                    crate::report::TaskIngestTrackerOutcome::Failed(reason) => {
+                        println!("task ingest {}: failed: {reason}", tracker.name);
+                    }
+                }
+            }
+        }
         OutputFormat::Json => {
             let metadata = ReportMetadata::new(
                 timestamp,
@@ -8812,15 +10969,59 @@ fn task_ingest_command(
             );
             println!(
                 "{}",
-                crate::presentation::json::task_ingest_json(
-                    &task_ingest_report(&summary),
-                    run,
-                    metadata,
-                )
+                crate::presentation::json::task_ingest_json(&report, run, metadata)
             );
         }
     }
-    Ok(())
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        // The per-tracker detail is already on stdout; this error is the exit
+        // class's reason, naming every failed tracker. `IngestIncomplete`
+        // outranks `Store` because both leave the run's contract unmet and
+        // class 8 names that state directly, while `Store` names one possible
+        // cause of it; a run whose only failures are unopenable databases
+        // keeps the class opening the database produces.
+        let detail = failures
+            .iter()
+            .map(|error| error.to_string())
+            .collect::<Vec<_>>()
+            .join("; ");
+        if failures
+            .iter()
+            .any(|error| matches!(error, Error::IngestIncomplete(_)))
+        {
+            Err(Error::IngestIncomplete(format!(
+                "task ingest: {} of {} configured trackers failed: {detail}",
+                failures.len(),
+                config.trackers.len(),
+            )))
+        } else {
+            Err(Error::Store(format!(
+                "task ingest: {} of {} configured trackers failed: {detail}",
+                failures.len(),
+                config.trackers.len(),
+            )))
+        }
+    }
+}
+
+/// Ingests one configured tracker's events under its own source name. The
+/// only failure classes this store path produces are `Store` (the database
+/// would not open, an insert refused) and `IngestIncomplete` (the events
+/// could not be read), both of which name the tracker in their message.
+fn ingest_one_tracker(
+    ledger_conn: &rusqlite::Connection,
+    tracker: &crate::config::TrackerConfig,
+) -> Result<crate::store::task_event::IngestSummary, Error> {
+    let tracker_conn =
+        crate::store::task_event::open_tracker_database(&tracker.path.join("beads.db"))?;
+    let reader = crate::store::task_event::BeadsEventReader::new(&tracker_conn);
+    crate::store::task_event::ingest(
+        ledger_conn,
+        crate::domain::ids::SourceNamespace::new(&tracker.name),
+        &reader,
+    )
 }
 
 /// `aub task report TASK-ID`: the task's total usage, resolved task-kind
@@ -8955,8 +11156,9 @@ fn account_command(clock: &impl Clock, invocation: &Invocation) -> Result<(), Er
     match subcommand {
         Some("list") => account_list_command(clock),
         Some("rename") => account_rename_command(clock, invocation),
+        Some("accept-identity") => account_accept_identity_command(clock, invocation),
         other => Err(Error::Usage(format!(
-            "account requires a subcommand (list | rename), got {other:?}"
+            "account requires a subcommand (list | rename | accept-identity), got {other:?}"
         ))),
     }
 }
@@ -9100,6 +11302,51 @@ fn account_rename_command(clock: &impl Clock, invocation: &Invocation) -> Result
     Ok(())
 }
 
+/// `aub account accept-identity PROVIDER NAME CHANGE_ID`: accepts the change
+/// `aub doctor` names as the same subscription (aub-8yaz), for a credential
+/// that was relabelled rather than replaced. A different subscription still
+/// takes a rename; see docs/subscription-identity-change.md.
+fn account_accept_identity_command(
+    clock: &impl Clock,
+    invocation: &Invocation,
+) -> Result<(), Error> {
+    let rest = &invocation.rest;
+    let usage = "account accept-identity requires PROVIDER NAME CHANGE_ID";
+    let provider = rest
+        .get(1)
+        .map(String::as_str)
+        .ok_or_else(|| Error::Usage(usage.to_string()))?;
+    let name = rest
+        .get(2)
+        .map(String::as_str)
+        .ok_or_else(|| Error::Usage(usage.to_string()))?;
+    let change_id = rest
+        .get(3)
+        .ok_or_else(|| Error::Usage(usage.to_string()))?
+        .parse::<i64>()
+        .map_err(|_| Error::Usage(format!("{usage}; CHANGE_ID must be an integer")))?;
+    if rest.len() > 4 {
+        return Err(Error::Usage(format!(
+            "{usage}, got {} extra argument(s)",
+            rest.len() - 4
+        )));
+    }
+
+    let mut conn = open_ledger(clock)?;
+    let established = crate::store::subscription_identity::accept_change(
+        &mut conn,
+        provider,
+        name,
+        crate::store::subscription_identity::SubscriptionChangeRowId::new(change_id),
+        clock.now(),
+    )?;
+    println!(
+        "account accept-identity: {provider} '{name}' change {change_id} accepted (established row {})",
+        established.value()
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9141,6 +11388,99 @@ mod tests {
             backup_resolve_destination(None, &bare).is_err(),
             "with neither an argument nor a configured destination the command must refuse"
         );
+    }
+
+    /// `--scheduled` is stripped from the positionals and reported as a flag
+    /// (aub-7xmr): the scheduled path sees the same destination arguments a
+    /// manual run would. The planted negative is a parser that leaves the
+    /// flag in the positionals, which would then be treated as a destination
+    /// path.
+    #[test]
+    fn backup_scheduled_flag_is_parsed_out_of_the_positionals() {
+        let args = parse_backup_args(&["--scheduled".to_string()]).unwrap();
+        assert!(args.scheduled);
+        assert!(args.positional.is_empty());
+        let args = parse_backup_args(&["--scheduled".to_string(), "/tmp/x".to_string()]).unwrap();
+        assert!(args.scheduled);
+        assert_eq!(args.positional, vec!["/tmp/x".to_string()]);
+        let args = parse_backup_args(&["/tmp/x".to_string()]).unwrap();
+        assert!(!args.scheduled);
+        assert_eq!(args.positional, vec!["/tmp/x".to_string()]);
+    }
+
+    /// `--scheduled` only creates an archive: combining it with `verify` or
+    /// `restore` is a usage error naming the flag, never a silently ignored
+    /// option on a different subcommand.
+    #[test]
+    fn backup_scheduled_with_verify_or_restore_is_a_usage_error() {
+        for rest in [
+            vec!["verify"],
+            vec!["verify", "/tmp/x"],
+            vec!["restore", "/tmp/a", "/tmp/b"],
+        ] {
+            let mut full = vec!["--scheduled".to_string()];
+            full.extend(rest.iter().map(|s| s.to_string()));
+            let err = parse_backup_args(&full).unwrap_err();
+            assert!(err.to_string().contains("--scheduled"), "{err}");
+        }
+    }
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn usage_message(result: Result<impl std::fmt::Debug, Error>) -> String {
+        match result {
+            Err(Error::Usage(message)) => message,
+            other => panic!("expected a usage error, got {other:?}"),
+        }
+    }
+
+    /// A dash-prefixed token is never taken as a path something is written to
+    /// (aub-lv12): `aub backup --help` once wrote an archive into `./--help`.
+    /// The planted negative is a parser that keeps the token as a destination,
+    /// which would return Ok here.
+    #[test]
+    fn dash_prefixed_written_paths_are_refused_by_name() {
+        let message = usage_message(parse_backup_args(&strings(&["-x"])));
+        assert!(
+            message.contains("-x") && message.contains("./-x"),
+            "{message}"
+        );
+        let message = usage_message(parse_backup_args(&strings(&["--scheduled", "-x"])));
+        assert!(message.contains("-x"), "{message}");
+        let message = usage_message(parse_restore_args(&strings(&["-a", "b"])));
+        assert!(message.contains("-a"), "{message}");
+        let message = usage_message(parse_restore_args(&strings(&["a", "-b"])));
+        assert!(message.contains("-b"), "{message}");
+        let message =
+            usage_message(parse_drill_args(&strings(&["--archive", "-a", "s"])).map(|_| ()));
+        assert!(message.contains("-a"), "{message}");
+        let message =
+            usage_message(parse_drill_args(&strings(&["--archive", "a", "-s"])).map(|_| ()));
+        assert!(message.contains("-s"), "{message}");
+        let message = usage_message(
+            parse_drill_args(&strings(&["--seed", "truncated-database", "-s"])).map(|_| ()),
+        );
+        assert!(message.contains("-s"), "{message}");
+    }
+
+    /// The escape for a path that really starts with `-` is `./-name`, and it
+    /// reaches every parser unchanged.
+    #[test]
+    fn dot_slash_spelling_of_a_dash_path_is_accepted() {
+        let args = parse_backup_args(&strings(&["./-dir"])).unwrap();
+        assert_eq!(args.positional, strings(&["./-dir"]));
+        let (archive, dest, _) = parse_restore_args(&strings(&["./-a", "./-b"])).unwrap();
+        assert_eq!(archive, PathBuf::from("./-a"));
+        assert_eq!(dest, PathBuf::from("./-b"));
+        match parse_drill_args(&strings(&["--archive", "./-a", "./-s"])).unwrap() {
+            DrillArgs::Archive { archive, scratch } => {
+                assert_eq!(archive, PathBuf::from("./-a"));
+                assert_eq!(scratch, PathBuf::from("./-s"));
+            }
+            DrillArgs::Seed { .. } => panic!("parsed as a seed drill"),
+        }
     }
 
     /// `aub sample` opens its ledger with the configured `sampling.request_timeout`,
@@ -9194,22 +11534,66 @@ mod tests {
         assert_eq!(unchanged_class.to_string(), other_class_text);
     }
 
-    /// The progress line's exact wording is the golden target (`aub-va6s`,
-    /// `aub-mh1c`): files done of total, sessions and events landed so far,
-    /// elapsed, and the rate over the interval since the previous line.
+    /// The `scanning` line's exact wording (`aub-4qk2`): files done of
+    /// total, events parsed so far, elapsed, and files per second since the
+    /// previous line.
     #[test]
-    fn golden_ingest_progress_line_format() {
-        let progress = crate::ingest::IngestProgress {
+    fn golden_ingest_progress_scanning_line_format() {
+        let progress = crate::ingest::IngestProgress::Scanning {
             files_done: 100,
-            files_total: 3830,
-            sessions_written: 12,
-            events_written: 4_567,
-            elapsed: crate::domain::time::MonotonicDuration::from_seconds(37),
-            rate_events_per_sec: 123.456,
+            files_total: 5900,
+            events_parsed: 12_345,
+            elapsed: crate::domain::time::MonotonicDuration::from_seconds(1),
+            rate_files_per_sec: Some(98.24),
         };
         assert_eq!(
             format_ingest_progress_line(&progress),
-            "ingest transcripts: progress files=100/3830 sessions=12 events=4567 elapsed=37s rate=123.5/s"
+            "ingest transcripts: scanning files=100/5900 events=12345 elapsed=1s rate=98.2 files/s"
+        );
+    }
+
+    /// The `deduplicating` line's exact wording (`aub-4qk2`): printed once,
+    /// with no rate, since nothing it counts moves while it runs.
+    #[test]
+    fn golden_ingest_progress_deduplicating_line_format() {
+        let progress = crate::ingest::IngestProgress::Deduplicating {
+            events_parsed: 304_544,
+            elapsed: crate::domain::time::MonotonicDuration::from_seconds(22),
+        };
+        assert_eq!(
+            format_ingest_progress_line(&progress),
+            "ingest transcripts: deduplicating events=304544 elapsed=22s"
+        );
+    }
+
+    /// The `writing` line's exact wording (`aub-4qk2`), with events committed
+    /// per second since the previous line, and the phase-start shape, which
+    /// has no previous line to measure from and so prints no rate.
+    #[test]
+    fn golden_ingest_progress_writing_line_format() {
+        let progress = crate::ingest::IngestProgress::Writing {
+            batches_done: 12,
+            batches_total: 72,
+            events_written: 95_000,
+            events_total: 304_544,
+            elapsed: crate::domain::time::MonotonicDuration::from_seconds(52),
+            rate_events_per_sec: Some(3_113.94),
+        };
+        assert_eq!(
+            format_ingest_progress_line(&progress),
+            "ingest transcripts: writing batches=12/72 events=95000/304544 elapsed=52s rate=3113.9 events/s"
+        );
+        let start = crate::ingest::IngestProgress::Writing {
+            batches_done: 0,
+            batches_total: 72,
+            events_written: 0,
+            events_total: 304_544,
+            elapsed: crate::domain::time::MonotonicDuration::from_seconds(30),
+            rate_events_per_sec: None,
+        };
+        assert_eq!(
+            format_ingest_progress_line(&start),
+            "ingest transcripts: writing batches=0/72 events=0/304544 elapsed=30s"
         );
     }
 
@@ -9609,10 +11993,10 @@ mod tests {
     }
 
     /// `--model` is a parsed token for every command, both the `--model M` and
-    /// `--model=M` spellings, and the parser honours the policy: status keeps
-    /// the single-value selector, spend hands each occurrence to its own
-    /// option parser as a repeatable filter (aub-satk), and every other
-    /// command rejects with the policy's reason.
+    /// `--model=M` spellings, and the parser honours the policy: status and its
+    /// deprecated alias keep the single-value selector, spend hands each
+    /// occurrence to its own option parser as a repeatable filter (aub-satk),
+    /// and every other command rejects with the policy's reason.
     #[test]
     fn the_parser_honours_the_model_policy_for_every_command() {
         for spelling in [
@@ -9633,7 +12017,7 @@ mod tests {
         }
 
         for command in Command::ALL {
-            if command == Command::Status {
+            if matches!(command, Command::Status | Command::Now) {
                 continue;
             }
             let result = parse_invocation(args(&[command.name(), "--model", "m"]));
@@ -9654,7 +12038,7 @@ mod tests {
                 },
                 FlagSupport::Accepted => {
                     panic!(
-                        "{command:?} declares --model accepted as a selector, but status is the only selector"
+                        "{command:?} declares --model accepted as a selector, but status and now are the only selectors"
                     )
                 }
             }
@@ -9687,10 +12071,39 @@ mod tests {
         assert_eq!(invocation.model, None);
     }
 
+    /// Status keeps the session selector as a command option, so both the
+    /// read-only activity form and the refresh-plus-activity form reach the
+    /// status dispatcher instead of being rejected as unknown arguments.
+    #[test]
+    fn status_accepts_session_id_with_or_without_refresh() {
+        for argv in [
+            vec!["status", "--session-id", "claude-code:session-a"],
+            vec!["status", "--refresh", "--session-id=claude-code:session-a"],
+        ] {
+            let parsed = parse_invocation(args(&argv)).expect("status session selector parses");
+            let Request::Run(invocation) = parsed else {
+                panic!("expected a runnable status invocation")
+            };
+            assert_eq!(invocation.command, Command::Status);
+            assert!(
+                invocation
+                    .rest
+                    .iter()
+                    .any(|arg| { arg == "--session-id" || arg.starts_with("--session-id=") })
+            );
+            assert!(
+                invocation
+                    .rest
+                    .iter()
+                    .any(|arg| arg.contains("claude-code:session-a"))
+            );
+        }
+    }
+
     /// `--no-color` is a parsed token for every command, and the parser honours
     /// the policy: a rejection emits the policy's reason, an acceptance lands as
-    /// the invocation's no_color. Status is the one command that accepts it,
-    /// because its rendering goes through the style layer that the flag turns
+    /// the invocation's no_color. Status and its deprecated alias accept it,
+    /// because their rendering goes through the style layer that the flag turns
     /// off; every other command still takes the rejection arm.
     #[test]
     fn the_parser_honours_the_no_color_policy_for_every_command() {
@@ -9743,14 +12156,11 @@ mod tests {
             let refused_flags = command.refused_flags();
             if refused_flags.is_empty() {
                 // A command whose policy accepts every shared flag has no
-                // refusal line to state, and status is the one such command:
-                // it accepts --no-color to turn the style layer off, and its
-                // refusal boundary is behavioural, stated in docs/commands.md.
-                // Any other command arriving here has grown an all-accepting
-                // policy and must state its refusal boundary somewhere.
-                assert_eq!(
-                    command,
-                    Command::Status,
+                // refusal line to state. Status and its deprecated alias are
+                // the only such commands; their behavioural boundaries are
+                // stated in docs/commands.md.
+                assert!(
+                    matches!(command, Command::Status | Command::Now),
                     "{command:?} help has no refusal boundary"
                 );
             }
@@ -9765,6 +12175,81 @@ mod tests {
                 "{command:?} help must state its format support"
             );
         }
+    }
+
+    /// `aub import seed-archive --help` and `docs/commands.md` both carry the
+    /// cutoff, the count it reports and the flag that decides where a vendor's
+    /// readings land. The planted negative: a check that only asked for the
+    /// word `superseded_by_native` somewhere would pass against the
+    /// legacy-meter note alone, so each assertion names the seed-archive
+    /// sentence it belongs to.
+    #[test]
+    fn seed_archive_help_and_docs_state_the_cutoff_and_its_count() {
+        let help = command_help_text(Command::Import);
+        assert!(
+            help.contains("--vendor-account VENDOR=ACCOUNT"),
+            "the usage line must carry the mapping flag: {help}"
+        );
+        let seed_notes: Vec<&str> = help
+            .lines()
+            .filter(|line| line.starts_with("  note: seed-archive"))
+            .collect();
+        assert!(
+            seed_notes
+                .iter()
+                .any(|note| note.contains("earliest native meter attempt")
+                    && note.contains("superseded_by_native")),
+            "a seed-archive note must state the cutoff and the count it reports: {seed_notes:?}"
+        );
+        assert!(
+            seed_notes
+                .iter()
+                .any(|note| note.contains("discarded_unmapped_vendor")),
+            "a seed-archive note must state what an unmapped vendor becomes: {seed_notes:?}"
+        );
+
+        let docs = include_str!("../docs/commands.md");
+        let seed = docs
+            .split("### `aub import seed-archive`")
+            .nth(1)
+            .expect("the seed importer must keep its own section in the command docs")
+            .split("\n## ")
+            .next()
+            .expect("the section must end at the next top-level heading");
+        for required in [
+            "earliest native meter attempt",
+            "superseded_by_native",
+            "--vendor-account VENDOR=ACCOUNT",
+            "discarded_unmapped_vendor",
+        ] {
+            assert!(
+                seed.contains(required),
+                "the seed-archive section must state {required:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn status_and_now_command_surface_documents_the_session_alias() {
+        let help = help_text();
+        assert!(help.contains("now      deprecated alias for status --refresh"));
+        assert!(help.contains("answers: what does the deprecated status --refresh alias report?"));
+        assert!(help.contains("options: --refresh | --session-id SESSION"));
+        assert!(help.contains("options: [--session-id SESSION]"));
+
+        let docs = include_str!("../docs/commands.md");
+        let status = docs
+            .split("## `aub status`")
+            .nth(1)
+            .expect("status must remain in the command docs");
+        assert!(status.contains("--session-id SESSION"));
+        let now = docs
+            .split("## `aub now`")
+            .nth(1)
+            .expect("now must remain in the command docs");
+        assert!(now.contains(
+            "aub: 'now' is deprecated and will be removed; use 'aub status --refresh' instead"
+        ));
     }
 
     /// `docs/commands.md` names every shipping command in a `## \`aub NAME\``
@@ -9876,6 +12361,53 @@ mod tests {
                     assert_eq!(after.verbosity, 2, "{command:?}");
                 }
                 other => panic!("{command:?} did not parse verbosity uniformly: {other:?}"),
+            }
+        }
+    }
+
+    /// `--help` / `-h` anywhere after a command name is that command's help
+    /// request, before any argument reaches the command (aub-lv12), and `aub
+    /// help <command>` is the same request.
+    #[test]
+    fn command_help_is_recognised_in_any_position_after_the_command() {
+        for command in Command::ALL {
+            let name = command.name();
+            for flag in ["--help", "-h"] {
+                for line in [
+                    vec![name, flag],
+                    vec![name, "x", flag],
+                    vec![name, "x", "y", flag, "z"],
+                ] {
+                    assert_eq!(
+                        parse_invocation(args(&line)).unwrap(),
+                        Request::CommandHelp(command),
+                        "{line:?}"
+                    );
+                }
+            }
+            assert_eq!(
+                parse_invocation(args(&["help", name])).unwrap(),
+                Request::CommandHelp(command)
+            );
+        }
+        assert_eq!(parse_invocation(args(&["help"])).unwrap(), Request::Help);
+        let message = usage_message(parse_invocation(args(&["help", "nope"])));
+        assert!(message.contains("nope"), "{message}");
+    }
+
+    /// The per-command help opens with `aub <command>` followed by the options
+    /// line the top-level help lists for it.
+    #[test]
+    fn command_help_text_opens_with_the_usage_line() {
+        for command in Command::ALL {
+            let text = command_help_text(command);
+            let first = text.lines().next().unwrap();
+            assert!(
+                first.starts_with(&format!("aub {}", command.name())),
+                "{first}"
+            );
+            if let Some(options) = command.options_help() {
+                assert!(first.contains(options), "{first}");
             }
         }
     }
@@ -10294,6 +12826,438 @@ mod tests {
         }
     }
 
+    fn transcript_args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    /// The transcript flags: the id plus every destination and option, with
+    /// the file destination as the default. Each negative names what it
+    /// refused: a missing id, a second destination, an unknown flag, and a
+    /// second bare word.
+    #[test]
+    fn transcript_flags_read_the_id_destinations_and_options() {
+        let parsed = parse_transcript_args(&transcript_args(&["aaaa0001"])).unwrap();
+        assert_eq!(parsed.id, "aaaa0001");
+        assert_eq!(parsed.destination, TranscriptDestination::DefaultFile);
+        assert!(!parsed.latest && !parsed.include_tools && !parsed.include_thinking);
+        assert_eq!(parsed.harness, None);
+
+        let parsed = parse_transcript_args(&transcript_args(&[
+            "aaaa0001",
+            "-p",
+            "--latest",
+            "--include-tools",
+            "--include-thinking",
+            "--harness",
+            "codex",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.destination, TranscriptDestination::Print);
+        assert!(parsed.latest && parsed.include_tools && parsed.include_thinking);
+        assert_eq!(parsed.harness.as_deref(), Some("codex"));
+
+        let parsed =
+            parse_transcript_args(&transcript_args(&["-o", "/tmp/out.md", "aaaa"])).unwrap();
+        assert_eq!(
+            parsed.destination,
+            TranscriptDestination::ExplicitPath(PathBuf::from("/tmp/out.md"))
+        );
+
+        let parsed =
+            parse_transcript_args(&transcript_args(&["aaaa", "--output=/tmp/dir"])).unwrap();
+        assert_eq!(
+            parsed.destination,
+            TranscriptDestination::ExplicitPath(PathBuf::from("/tmp/dir"))
+        );
+
+        let parsed = parse_transcript_args(&transcript_args(&["aaaa", "-c"])).unwrap();
+        assert_eq!(parsed.destination, TranscriptDestination::Clipboard);
+
+        for (rest, expected) in [
+            (transcript_args(&[]), "requires a session id"),
+            (
+                transcript_args(&["aaaa", "-p", "-o"]),
+                "choose one of -o, -p or -c",
+            ),
+            (
+                transcript_args(&["aaaa", "-p", "-c"]),
+                "choose one of -o, -p or -c",
+            ),
+            (transcript_args(&["aaaa", "--bogus"]), "--bogus"),
+            (transcript_args(&["aaaa", "-z"]), "-z"),
+            (
+                transcript_args(&["aaaa", "bbbb"]),
+                "unexpected argument: bbbb",
+            ),
+            (
+                transcript_args(&["aaaa", "--harness"]),
+                "--harness requires",
+            ),
+            (
+                transcript_args(&["aaaa", "--harness="]),
+                "--harness requires",
+            ),
+        ] {
+            match parse_transcript_args(&rest) {
+                Err(Error::Usage(message)) => {
+                    assert!(
+                        message.contains(expected),
+                        "{message:?} must name {expected:?}"
+                    )
+                }
+                other => panic!("expected a usage error naming {expected:?}, got {other:?}"),
+            }
+        }
+    }
+
+    fn transcript_candidate(
+        source: &str,
+        native: &str,
+        start: i64,
+        project: &str,
+    ) -> crate::store::transcript_session::TranscriptSession {
+        crate::store::transcript_session::TranscriptSession {
+            source: crate::domain::ids::SourceNamespace::new(source),
+            native_session_id: crate::domain::ids::NativeSessionId::new(native),
+            start: crate::domain::time::UtcTimestamp::from_unix_nanos(start),
+            project_key: crate::sessions::resolver::ProjectKey::new(project),
+        }
+    }
+
+    /// Selection over the bead's two-candidate case: one match renders, zero
+    /// names the id, two fail listing harness, start and project each, and
+    /// `--latest` picks the later start.
+    #[test]
+    fn transcript_selection_resolves_lists_or_picks_latest() {
+        let pair = vec![
+            transcript_candidate("claude-code", "aaaa0001-early", 100, "proj-alpha"),
+            transcript_candidate("codex", "aaaa0002-late", 200, "proj-beta"),
+        ];
+        let only = select_transcript_session(&pair[..1], "aaaa0001", None, false).unwrap();
+        assert_eq!(only.native_session_id.as_str(), "aaaa0001-early");
+
+        match select_transcript_session(&[], "zzzz", None, false) {
+            Err(Error::Usage(message)) => assert!(message.contains("zzzz")),
+            other => panic!("expected a usage error naming the id, got {other:?}"),
+        }
+
+        match select_transcript_session(&pair, "aaaa", None, false) {
+            Err(Error::Usage(message)) => {
+                assert!(
+                    message.contains("2 sessions"),
+                    "{message:?} counts the candidates"
+                );
+                assert!(
+                    message.contains("--latest"),
+                    "{message:?} names the way out"
+                );
+                for expected in [
+                    "aaaa0001-early",
+                    "aaaa0002-late",
+                    "claude-code",
+                    "codex",
+                    "proj-alpha",
+                    "proj-beta",
+                ] {
+                    assert!(
+                        message.contains(expected),
+                        "{message:?} must name {expected:?}"
+                    );
+                }
+            }
+            other => panic!("expected the ambiguous listing, got {other:?}"),
+        }
+
+        let latest = select_transcript_session(&pair, "aaaa", None, true).unwrap();
+        assert_eq!(latest.native_session_id.as_str(), "aaaa0002-late");
+
+        // The planted negative: picking the first row instead of the last
+        // would still return a plausible session, so this pins the later one.
+        let reversed = vec![pair[1].clone(), pair[0].clone()];
+        let latest_reversed = select_transcript_session(&reversed, "aaaa", None, true).unwrap();
+        assert_eq!(
+            latest_reversed.native_session_id.as_str(),
+            "aaaa0001-early",
+            "latest is the last row in resolution order, not the later start"
+        );
+    }
+
+    /// The default output name pins the date, the project and the short id;
+    /// `unknown-project` is spelled `noproject`, the one invention in the name.
+    #[test]
+    fn transcript_default_name_dates_projects_and_shortens_the_id() {
+        let session = transcript_candidate(
+            "claude-code",
+            "190c2fb2-1111-4222-8333-444444444444",
+            1_788_652_800_000_000_000,
+            "llm-workflow",
+        );
+        assert_eq!(
+            transcript_default_file_name(&session),
+            "2026-09-06-llm-workflow-190c2fb2.md"
+        );
+        let unknown = transcript_candidate("claude-code", "abcdef12-0000", 100, "unknown-project");
+        assert_eq!(
+            transcript_default_file_name(&unknown),
+            "1970-01-01-noproject-abcdef12.md"
+        );
+    }
+
+    /// The default output path lands under `~/agent-transcripts/` with the
+    /// default name, creating the directory. The home travels as a parameter
+    /// so the test never touches the process environment.
+    #[test]
+    fn transcript_default_path_lives_under_home_agent_transcripts() {
+        let session = transcript_candidate("claude-code", "aaaa0001-early", 100, "proj-alpha");
+        let home = std::env::temp_dir().join(format!(
+            "aub-xpfl-home-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock runs forward")
+                .as_nanos()
+        ));
+        let path =
+            transcript_default_output_path_for_home(&home.to_string_lossy(), &session).unwrap();
+        assert_eq!(
+            path,
+            home.join("agent-transcripts")
+                .join("1970-01-01-proj-alpha-aaaa0001.md")
+        );
+        assert!(home.join("agent-transcripts").is_dir());
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// An explicit `-o` path with a trailing separator names a directory;
+    /// anything else names the file itself.
+    #[test]
+    fn transcript_explicit_dir_detection_uses_trailing_separator_or_reality() {
+        let scratch = std::env::temp_dir().join(format!(
+            "aub-xpfl-dir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock runs forward")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&scratch).unwrap();
+        assert!(transcript_explicit_path_is_dir(&scratch));
+        assert!(transcript_explicit_path_is_dir(&scratch.join("")));
+        assert!(!transcript_explicit_path_is_dir(&scratch.join("out.md")));
+        std::fs::remove_dir_all(&scratch).ok();
+    }
+
+    /// The exported transcript file is mode 0600 on unix, whatever the umask,
+    /// and the directories the export creates are mode 0700 (aub-ywqw). The
+    /// markdown carries tool results as recorded, and the file name carries
+    /// the project and the shortened session id, so both must stay private
+    /// to the exporting user.
+    #[cfg(unix)]
+    mod transcript_file_permissions {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        fn scratch() -> PathBuf {
+            std::env::temp_dir().join(format!(
+                "aub-ywqw-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock runs forward")
+                    .as_nanos()
+            ))
+        }
+
+        fn mode_of(path: &Path) -> u32 {
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+        }
+
+        /// The file an export writes is mode 0600 and holds exactly the
+        /// rendered markdown.
+        #[test]
+        fn export_writes_the_file_at_mode_0600() {
+            let root = scratch();
+            std::fs::create_dir_all(&root).unwrap();
+            let target = root.join("out.md");
+            write_transcript_file(&target, "# heading\n").unwrap();
+            assert_eq!(mode_of(&target), 0o600);
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "# heading\n");
+            std::fs::remove_dir_all(&root).ok();
+        }
+
+        /// Planted negative: exporting over yesterday's 0644 file tightens it
+        /// and replaces its content. The ledger helper opens without
+        /// truncating, so skipping the explicit cut leaves a stale tail after
+        /// a shorter markdown.
+        #[test]
+        fn export_tightens_a_preexisting_wider_file_and_replaces_its_content() {
+            let root = scratch();
+            std::fs::create_dir_all(&root).unwrap();
+            let target = root.join("out.md");
+            std::fs::write(&target, "an older, longer transcript body").unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(mode_of(&target), 0o644);
+
+            write_transcript_file(&target, "new").unwrap();
+            assert_eq!(mode_of(&target), 0o600);
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+            std::fs::remove_dir_all(&root).ok();
+        }
+
+        /// A parent directory this export creates is mode 0700; one that
+        /// already existed keeps its own mode, because `-o /tmp/out.md` must
+        /// not tighten /tmp.
+        #[test]
+        fn export_creates_a_missing_parent_at_mode_0700_and_leaves_an_existing_one() {
+            let root = scratch();
+            std::fs::create_dir_all(&root).unwrap();
+            let existing_mode = mode_of(&root);
+
+            write_transcript_file(&root.join("new/sub/out.md"), "x").unwrap();
+            assert_eq!(mode_of(&root.join("new/sub")), 0o700);
+            assert_eq!(mode_of(&root), existing_mode);
+
+            std::fs::remove_dir_all(&root).ok();
+        }
+
+        /// The default destination directory is created at 0700, and a wider
+        /// one left by an older build is tightened in place rather than left
+        /// standing: the repair-not-refuse policy `create_file_mode_0600`
+        /// documents for the ledger.
+        #[test]
+        fn default_destination_directory_is_0700_and_tightens_a_wider_one() {
+            let root = scratch();
+            let home = root.join("home");
+            let target = home.join("agent-transcripts");
+            let session = transcript_candidate("claude-code", "aaaa0001-early", 100, "proj-alpha");
+
+            transcript_default_output_path_for_home(&home.to_string_lossy(), &session).unwrap();
+            assert_eq!(mode_of(&target), 0o700);
+
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+            transcript_default_output_path_for_home(&home.to_string_lossy(), &session).unwrap();
+            assert_eq!(mode_of(&target), 0o700);
+
+            std::fs::remove_dir_all(&root).ok();
+        }
+    }
+
+    /// The read loop renders the files that exist (flagging the subagent
+    /// one) and reports the missing one by path, so the caller can render
+    /// the rest and still exit non-zero.
+    #[test]
+    fn transcript_read_renders_what_exists_and_reports_what_does_not() {
+        let scratch = std::env::temp_dir().join(format!(
+            "aub-xpfl-read-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock runs forward")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(scratch.join("sess/subagents")).unwrap();
+        let parent = scratch.join("sess.jsonl");
+        let subagent = scratch.join("sess/subagents/agent-x.jsonl");
+        std::fs::write(
+            &parent,
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"},\"timestamp\":\"2026-09-06T10:00:00.000Z\"}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &subagent,
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"sub\"},\"timestamp\":\"2026-09-06T10:01:00.000Z\"}\n",
+        )
+        .unwrap();
+        let gone = scratch.join("gone.jsonl").to_string_lossy().to_string();
+        let renderer = crate::presentation::transcript::renderer_for("claude-code").unwrap();
+        let (rendered, missing, skipped) = read_transcript_files(
+            renderer,
+            &[
+                parent.to_string_lossy().to_string(),
+                subagent.to_string_lossy().to_string(),
+                gone.clone(),
+            ],
+        );
+        assert_eq!(rendered.len(), 2);
+        assert!(!rendered[0].is_subagent);
+        assert!(rendered[1].is_subagent);
+        assert_eq!(rendered[1].file_name, "agent-x.jsonl");
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].0, gone);
+        assert_eq!(
+            missing[0].1.kind(),
+            std::io::ErrorKind::NotFound,
+            "a vanished file reports as missing, not unreadable"
+        );
+        assert!(
+            skipped.is_empty(),
+            "the claude-code reading counts nothing skipped"
+        );
+        std::fs::remove_dir_all(&scratch).ok();
+    }
+
+    /// The read loop aggregates skipped-line counts across files, so the
+    /// caller reports each unknown type once at the end of the export.
+    #[test]
+    fn transcript_read_aggregates_skipped_counts_across_files() {
+        let scratch = std::env::temp_dir().join(format!(
+            "aub-51wv-read-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock runs forward")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let first = scratch.join("first.jsonl");
+        let second = scratch.join("second.jsonl");
+        std::fs::write(&first, "{\"type\":\"mystery_widget\",\"payload\":{}}\n").unwrap();
+        std::fs::write(
+            &second,
+            "{\"type\":\"mystery_widget\",\"payload\":{}}\n{\"type\":\"other_widget\",\"payload\":{}}\n",
+        )
+        .unwrap();
+        let renderer = crate::presentation::transcript::renderer_for("codex").unwrap();
+        let (rendered, missing, skipped) = read_transcript_files(
+            renderer,
+            &[
+                first.to_string_lossy().to_string(),
+                second.to_string_lossy().to_string(),
+            ],
+        );
+        assert_eq!(rendered.len(), 2);
+        assert!(missing.is_empty());
+        assert!(rendered.iter().all(|file| file.messages.is_empty()));
+        assert_eq!(skipped.get("mystery_widget"), Some(&2));
+        assert_eq!(skipped.get("other_widget"), Some(&1));
+        std::fs::remove_dir_all(&scratch).ok();
+    }
+
+    /// The export help line documents `transcript` with the resolution rule
+    /// and the four destinations, so the surface the bead ships is the
+    /// surface `--help` states.
+    #[test]
+    fn export_help_documents_transcript_with_destinations() {
+        let options = Command::Export
+            .options_help()
+            .expect("export documents options");
+        for expected in [
+            "transcript",
+            "-o [PATH]",
+            "-p",
+            "-c",
+            "--latest",
+            "--include-tools",
+            "--include-thinking",
+            "--harness",
+        ] {
+            assert!(
+                options.contains(expected),
+                "{options:?} must document {expected:?}"
+            );
+        }
+    }
+
     #[test]
     fn resolve_config_file_path_prefers_the_flag_over_the_environment_and_default() {
         let env = FakeEnv::new()
@@ -10311,6 +13275,36 @@ mod tests {
             .set("HOME", "/tmp/home")
             .set("AUB_CONFIG_FILE", "/from/env.toml");
         assert_eq!(resolve_config_file_path(None, &env), "/from/env.toml");
+    }
+
+    /// The review horizon `calibrate show`, `history` and `compare` label
+    /// health by is the configured one, read from the file the environment
+    /// names (`aub-fdh3`). The planted negative is the same environment with
+    /// no such file, which resolves the thirty-day default: a hard-coded
+    /// thirty days passes that half and fails the first.
+    #[test]
+    fn calibration_review_after_reads_the_configured_horizon_not_the_default() {
+        let state = test_support::StateDir::new();
+        let file = state.path().join("aub.toml");
+        std::fs::write(&file, "[calibration]\nreview_after = \"7d\"\n")
+            .expect("the config file must write");
+        let env = FakeEnv::new()
+            .set("HOME", "/nonexistent")
+            .set("AUB_CONFIG_FILE", file.to_str().expect("a UTF-8 temp path"));
+        assert_eq!(
+            calibration_review_after_from(&env).expect("the configuration must resolve"),
+            MonotonicDuration::from_seconds(7 * 86_400)
+        );
+
+        let missing = state.path().join("absent.toml");
+        let env = FakeEnv::new().set("HOME", "/nonexistent").set(
+            "AUB_CONFIG_FILE",
+            missing.to_str().expect("a UTF-8 temp path"),
+        );
+        assert_eq!(
+            calibration_review_after_from(&env).expect("the configuration must resolve"),
+            MonotonicDuration::from_seconds(30 * 86_400)
+        );
     }
 
     #[test]
@@ -10378,12 +13372,15 @@ destination = "/tmp/aub-golden/backups"
 name = "work-primary"
 provider = "provider-a"
 credential = { kind = "file", path = "/tmp/aub-golden/creds-primary.json" }
+opencode_workspace = "wrk_golden"
+plan_tier = "max-20x"
 
 [[accounts]]
 name = "work-secondary"
-provider = "provider-b"
+provider = "codex"
 credential = { kind = "env", name = "AUB_GOLDEN_TOKEN" }
 exclusivity_policy = "permit_passive"
+codex_home = "/tmp/aub-golden/codex-home"
 
 [[transcripts]]
 name = "cli-a"
@@ -10530,9 +13527,46 @@ usage_evidence = "measured"
         );
     }
 
+    /// Array line shapes for plan_tier (aub-y5hj): an account with a configured
+    /// plan_tier renders a dim sub-row with the tier value, while an account
+    /// without plan_tier renders no plan_tier line.
+    #[test]
+    fn config_boxed_account_plan_tier_rendered_only_when_set() {
+        let (config, provenance, _, file_path) = config_boxed_fixture();
+        let home = "/home/synthetic-user";
+        let text = config_boxed_render(
+            &config,
+            &provenance,
+            &file_path,
+            home,
+            crate::presentation::Style::plain(),
+        );
+        let primary: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("plan_tier"))
+            .collect();
+        assert_eq!(
+            primary.len(),
+            1,
+            "exactly one plan_tier row is rendered: {primary:?}"
+        );
+        assert!(
+            primary[0].contains("plan_tier max-20x"),
+            "the plan_tier row names key and value: {:?}",
+            primary[0]
+        );
+        assert!(
+            primary[0].starts_with("│      plan_tier"),
+            "the plan_tier row is indented like other sub-rows: {:?}",
+            primary[0]
+        );
+    }
+
     /// Every resolver key appears exactly once without its section prefix
     /// (aub-34ik): the test walks `Provenance::entries()` and finds each
     /// key's last segment in the boxed output, while no dotted key survives.
+    /// Extended in aub-y5hj to verify that every per-account and per-transcript
+    /// provenance row key outside table columns is rendered in the boxed view.
     #[test]
     fn config_boxed_every_resolver_key_appears_once_without_prefix() {
         let (config, provenance, _, file_path) = config_boxed_fixture();
@@ -10556,6 +13590,27 @@ usage_evidence = "measured"
                 "the boxed output must contain the last segment {last:?} of {key:?}"
             );
         }
+        let rows = config.provenance_rows(&provenance);
+        assert!(
+            rows.iter().any(|r| r.key.ends_with(".plan_tier"))
+                && rows.iter().any(|r| r.key.ends_with(".codex_home"))
+                && rows.iter().any(|r| r.key.ends_with(".opencode_workspace")),
+            "CONFIG_BOXED_GOLDEN_TOML must set plan_tier, codex_home, and opencode_workspace on at least one account each"
+        );
+        for row in &rows {
+            let last = row.key.rsplit('.').next().unwrap_or(row.key.as_str());
+            if matches!(last, "name" | "provider" | "credential" | "format" | "root") {
+                continue;
+            }
+            if last == "exclusivity_policy" && row.value == "forbid_passive" {
+                continue;
+            }
+            assert!(
+                text.contains(last),
+                "the boxed output must contain the last segment {last:?} of {key:?}",
+                key = row.key
+            );
+        }
         for (key, _) in &entries {
             if key.contains('.') {
                 assert!(
@@ -10567,13 +13622,16 @@ usage_evidence = "measured"
     }
 
     /// A `--set` override lands in its section with source `override`
-    /// (aub-34ik): the freshness block shows `meter  5m  override`.
+    /// (aub-34ik): the freshness block shows `meter  15m  override`. The value
+    /// is 15m rather than 5m because `validate_sampling_schedule` refuses a
+    /// horizon inside one cadence plus one tick (aub-eun.13), and the golden
+    /// TOML carries no `[sampling]` section, so the defaults apply.
     #[test]
     fn config_boxed_set_override_shows_in_its_section() {
         let home = "/home/synthetic-user";
         let env = FakeEnv::new().set("HOME", home);
         let file_path = format!("{home}/.config/aub/config.toml");
-        let overrides = crate::config::Overrides::new().set("freshness.meter", "5m");
+        let overrides = crate::config::Overrides::new().set("freshness.meter", "15m");
         let (config, provenance) = crate::config::resolve(
             &overrides,
             &env,
@@ -10591,7 +13649,9 @@ usage_evidence = "measured"
         let freshness_at = text.find("freshness").expect("a freshness section");
         let row = text
             .lines()
-            .find(|line| line.contains("meter") && line.contains("5m") && line.contains("override"))
+            .find(|line| {
+                line.contains("meter") && line.contains("15m") && line.contains("override")
+            })
             .expect("the override row names key, value and source");
         let row_at = text.find(row).expect("the row is in the output");
         assert!(
@@ -10690,7 +13750,7 @@ usage_evidence = "measured"
     ///
     /// The one named exception is the flag-gated branch (aub-yg2q): a bare
     /// `--refresh` routes through `status_refresh_attempts`, which takes the
-    /// same forced sampling pass `aub now` takes. The scan below still holds
+    /// forced sampling pass. The scan below still holds
     /// the default path to the read-only contract: without the flag the
     /// command references no sampling helper at all, and the behaviour (no
     /// attempt without the flag, exactly one attempt with it) is owned by the
@@ -10701,7 +13761,7 @@ usage_evidence = "measured"
         // The status path is fn status and the helpers it alone uses, so the
         // scan covers the bodies that carry its work, not just its own text.
         // The refresh branch (`status_refresh_attempts`, sharing
-        // `forced_sampling_batch` with `now`) is deliberately not scanned: it
+        // `forced_sampling_batch` with the deprecated alias) is deliberately not scanned: it
         // is the sampling path the operator explicitly asked for, and the
         // default path's contract is what this scan protects.
         let status_body = [
@@ -10979,7 +14039,7 @@ usage_evidence = "measured"
                     vec!["--provider".to_string(), "anthropic".to_string()]
                 );
             }
-            other @ (Request::Version | Request::Help) => {
+            other @ (Request::Version | Request::Help | Request::CommandHelp(_)) => {
                 panic!("unexpected parse result: {other:?}")
             }
         }
@@ -11003,6 +14063,106 @@ usage_evidence = "measured"
             clear_options.contains("--all"),
             "clear-diagnostics must keep --all: {clear_options}"
         );
+    }
+
+    /// The vendor mapping reaches the importer as the operator spelled it, and a
+    /// pair with no `=` is a usage error rather than a silently ignored flag.
+    #[test]
+    fn seed_archive_flags_carry_repeatable_vendor_accounts() {
+        let flags = seed_archive_import_flags(&strings(&[
+            "seed-archive",
+            "--source",
+            "/tmp/seed",
+            "--backup",
+            "/tmp/archive",
+            "--vendor-account",
+            "claude=gmail-account",
+            "--vendor-account",
+            "codex=codex-account",
+        ]))
+        .expect("the seed flags must parse");
+        assert_eq!(flags.source, "/tmp/seed");
+        assert_eq!(flags.backup, "/tmp/archive");
+        assert_eq!(
+            flags.vendor_accounts,
+            vec![
+                ("claude".to_string(), "gmail-account".to_string()),
+                ("codex".to_string(), "codex-account".to_string()),
+            ],
+        );
+
+        let error = seed_archive_import_flags(&strings(&[
+            "seed-archive",
+            "--source",
+            "/tmp/seed",
+            "--backup",
+            "/tmp/archive",
+            "--vendor-account",
+            "claude",
+        ]))
+        .expect_err("a pair with no = must refuse");
+        assert_eq!(error.exit_class(), crate::error::ExitClass::Usage);
+    }
+
+    /// The mapping is validated against `[[accounts]]` before anything is
+    /// written: the account must be configured, and under the provider the
+    /// vendor actually reads.
+    #[test]
+    fn seed_archive_vendor_accounts_resolve_only_against_the_configured_provider() {
+        let file = r#"
+[[accounts]]
+name = "anthropic-account"
+provider = "anthropic"
+
+[[accounts]]
+name = "codex-account"
+provider = "codex"
+"#;
+        let (config, _provenance) = crate::config::resolve(
+            &crate::config::Overrides::new(),
+            &crate::config::FakeEnv::new().set("HOME", "/nonexistent-home"),
+            Some(file),
+            "test-config.toml",
+        )
+        .expect("the fixture config must resolve");
+
+        let resolved = resolve_seed_vendor_accounts(
+            &[
+                ("claude".to_string(), "anthropic-account".to_string()),
+                ("codex".to_string(), "codex-account".to_string()),
+            ],
+            &config.accounts,
+        )
+        .expect("both mappings name a configured account of the right provider");
+        assert_eq!(
+            resolved.get("claude").map(|target| target.account.as_str()),
+            Some("anthropic-account"),
+        );
+        assert_eq!(
+            resolved.get("codex").map(|target| target.provider.as_str()),
+            Some("codex"),
+        );
+
+        let crossed = resolve_seed_vendor_accounts(
+            &[("claude".to_string(), "codex-account".to_string())],
+            &config.accounts,
+        )
+        .expect_err("a vendor must not map onto another provider's account");
+        assert_eq!(crossed.exit_class(), crate::error::ExitClass::Usage);
+
+        let missing = resolve_seed_vendor_accounts(
+            &[("claude".to_string(), "not-configured".to_string())],
+            &config.accounts,
+        )
+        .expect_err("an unconfigured account must refuse");
+        assert_eq!(missing.exit_class(), crate::error::ExitClass::Usage);
+
+        let unknown_vendor = resolve_seed_vendor_accounts(
+            &[("cursor".to_string(), "anthropic-account".to_string())],
+            &config.accounts,
+        )
+        .expect_err("a vendor no provider reads must refuse");
+        assert_eq!(unknown_vendor.exit_class(), crate::error::ExitClass::Usage);
     }
 
     #[test]
@@ -11165,6 +14325,36 @@ usage_evidence = "measured"
         }
     }
 
+    /// `aub account accept-identity` refuses a missing, non-integer or extra
+    /// positional before it opens the ledger.
+    #[test]
+    fn account_accept_identity_refuses_malformed_positionals() {
+        let invocation = |rest: &[&str]| Invocation {
+            command: Command::Account,
+            format: OutputFormat::Text,
+            verbosity: 0,
+            explain: ExplainMode::Off,
+            account: None,
+            model: None,
+            no_color: false,
+            rest: rest.iter().map(|arg| arg.to_string()).collect(),
+        };
+        for rest in [
+            &["accept-identity"][..],
+            &["accept-identity", "anthropic", "primary"][..],
+            &["accept-identity", "anthropic", "primary", "seven"][..],
+            &["accept-identity", "anthropic", "primary", "7", "extra"][..],
+        ] {
+            match account_command(&RealClock::new(), &invocation(rest)) {
+                Err(Error::Usage(msg)) => assert!(
+                    msg.contains("PROVIDER NAME CHANGE_ID"),
+                    "expected the positionals named for {rest:?}, got {msg}"
+                ),
+                other => panic!("expected Error::Usage for {rest:?}, got {other:?}"),
+            }
+        }
+    }
+
     fn function_body(source: &str, declaration: &str) -> String {
         let start = source
             .find(declaration)
@@ -11175,6 +14365,781 @@ usage_evidence = "measured"
             .map(|offset| offset + declaration.len() + 1)
             .unwrap_or(rest.len());
         rest[..end].to_string()
+    }
+
+    /// A ledger whose `anthropic/default/five_hour` scope has an active
+    /// per-kind calibration and nothing else calibrated.
+    fn per_kind_active_ledger() -> (
+        crate::store::calibrate_cli_test_ledger::CalibrateCliTestLedgerDir,
+        rusqlite::Connection,
+    ) {
+        use crate::store::calibration_multivariate_result::{
+            insert_multivariate_result, per_kind_fixture,
+        };
+        let (dir, mut conn) = calibrate_fixture_db();
+        per_kind_fixture::seed_run_and_candidate(&mut conn, "default");
+        insert_multivariate_result(
+            &mut conn,
+            &per_kind_fixture::result(per_kind_fixture::RESULT_ID, "default"),
+        )
+        .expect("the per-kind result must insert");
+        per_kind_fixture::activate(&mut conn, 3_000, None).expect("the per-kind result activates");
+        (dir, conn)
+    }
+
+    /// `spend --window-equivalent` over a window whose active calibration is
+    /// per-kind names that calibration as the reason no conversion exists.
+    /// The planted negative is the fallback a per-kind scope must not take:
+    /// read as uncalibrated, the same window would go to the rate-card
+    /// estimate and report a missing rate card instead.
+    #[test]
+    fn spend_window_equivalent_names_an_active_per_kind_calibration_rather_than_estimating() {
+        let (_dir, conn) = per_kind_active_ledger();
+        let book = crate::valuation::RateBook::default();
+        let resolver = SpendWindowResolver {
+            conn: &conn,
+            active_cost_model: None,
+            rate_cards: &book,
+            window_key: "five_hour",
+            timestamp: crate::domain::time::UtcTimestamp::from_unix_nanos(4_000),
+            review_after: MonotonicDuration::from_seconds(30 * 86_400),
+            health_refusal: std::cell::Cell::new(None),
+            cost_model_mismatch: std::cell::RefCell::new(None),
+        };
+        let usage = crate::domain::tokens::UsageVector::new(
+            crate::domain::tokens::KnownTokenVector::new(
+                crate::domain::tokens::InputTokens::new(10),
+                crate::domain::tokens::OutputTokens::new(10),
+                crate::domain::tokens::CacheReadTokens::new(0),
+                crate::domain::tokens::CacheWriteTokens::new(0),
+            ),
+            std::collections::BTreeMap::new(),
+            crate::evidence::CoverageCompleteness::Complete,
+            crate::evidence::EvidenceQuality::Measured,
+        );
+        let derivation = resolver
+            .resolve(Some("acct"), Some("anthropic"), None, None, &usage)
+            .expect("the resolver must answer");
+        let missing: Vec<String> = derivation
+            .missing()
+            .expect("a per-kind scope converts nothing")
+            .iter()
+            .map(|fact| fact.as_str().to_string())
+            .collect();
+        assert!(
+            missing
+                .iter()
+                .any(|fact| fact.contains("per-kind") && fact.contains("promoted-mvcand-1")),
+            "{missing:?}"
+        );
+    }
+
+    /// A scalar calibration fitted at `fit_nanos`, built in memory: the health
+    /// decision reads only the calibration's own fields.
+    fn review_window_calibration(fit_nanos: i64) -> crate::store::calibration::WindowCalibration {
+        let scope = crate::store::calibration::CalibrationScope {
+            provider: crate::store::cost_model::ProviderKey::new("anthropic"),
+            plan_tier: crate::store::calibration::PlanTier::new("default"),
+            window_semantic_key: crate::domain::window::WindowSemanticKey::new("five_hour"),
+        };
+        crate::store::calibration::minimal_fixture(
+            "five_hour-review-calibration",
+            &scope,
+            &crate::domain::ids::MeterSemanticsId::new("fixture-meter-v1"),
+            &crate::domain::ids::BillingSemanticsId::new("fixture-billing-v1"),
+            &crate::domain::provenance::CostModelId::new("fixture-cost-model"),
+            crate::domain::credits::CreditsPerPercentagePoint::from_micros_per_point(100),
+            crate::store::cost_model::ValidityInterval::new(
+                crate::domain::time::UtcTimestamp::from_unix_nanos(0),
+                crate::domain::time::UtcTimestamp::from_unix_nanos(i64::MAX),
+            )
+            .expect("the validity interval is ordered"),
+            crate::domain::time::UtcTimestamp::from_unix_nanos(fit_nanos),
+        )
+    }
+
+    const REVIEW_FIT_NANOS: i64 = 1_000_000_000_000;
+    const ONE_SECOND_NANOS: i64 = 1_000_000_000;
+
+    fn review_after_thirty_days() -> MonotonicDuration {
+        MonotonicDuration::from_seconds(30 * 86_400)
+    }
+
+    fn review_instant_nanos() -> i64 {
+        REVIEW_FIT_NANOS + 30 * 86_400 * ONE_SECOND_NANOS
+    }
+
+    /// The health can-run and spend both read turns `review_due` exactly at
+    /// the fit time plus `calibration.review_after` (`aub-8pjw`): current one
+    /// second before, due at the instant and one second after. The planted
+    /// negative is the second before, which a wiring that passed no review
+    /// instant, or one dated from the wrong base, gets wrong on one side.
+    #[test]
+    fn stored_window_calibration_health_turns_review_due_at_the_configured_instant() {
+        use crate::calibration::health::CalibrationHealth;
+        let (_dir, conn) = calibrate_fixture_db();
+        let calibration = review_window_calibration(REVIEW_FIT_NANOS);
+        let at = |offset: i64| {
+            stored_window_calibration_health(
+                &conn,
+                &calibration,
+                None,
+                review_after_thirty_days(),
+                crate::domain::time::UtcTimestamp::from_unix_nanos(review_instant_nanos() + offset),
+            )
+            .expect("the health must compute")
+        };
+        assert_eq!(at(-ONE_SECOND_NANOS), CalibrationHealth::Current);
+        assert_eq!(at(0), CalibrationHealth::ReviewDue);
+        assert_eq!(at(ONE_SECOND_NANOS), CalibrationHealth::ReviewDue);
+    }
+
+    /// The spend resolver judges a stored calibration by its configured
+    /// review instant, at the resolver's own report timestamp, on both sides
+    /// of the boundary.
+    #[test]
+    fn spend_resolver_calibration_health_reads_the_configured_review_instant() {
+        use crate::calibration::health::CalibrationHealth;
+        let (_dir, conn) = calibrate_fixture_db();
+        let book = crate::valuation::RateBook::default();
+        let calibration = review_window_calibration(REVIEW_FIT_NANOS);
+        let health_at = |offset: i64| {
+            let resolver = SpendWindowResolver {
+                conn: &conn,
+                active_cost_model: None,
+                rate_cards: &book,
+                window_key: "five_hour",
+                timestamp: crate::domain::time::UtcTimestamp::from_unix_nanos(
+                    review_instant_nanos() + offset,
+                ),
+                review_after: review_after_thirty_days(),
+                health_refusal: std::cell::Cell::new(None),
+                cost_model_mismatch: std::cell::RefCell::new(None),
+            };
+            resolver
+                .calibration_health(&calibration)
+                .expect("the health must compute")
+        };
+        assert_eq!(health_at(-ONE_SECOND_NANOS), CalibrationHealth::Current);
+        assert_eq!(health_at(0), CalibrationHealth::ReviewDue);
+        assert_eq!(health_at(ONE_SECOND_NANOS), CalibrationHealth::ReviewDue);
+    }
+
+    /// Stores and activates, through the real gate, a scalar calibration for
+    /// `anthropic/default/five_hour` fitted at `fit_nanos` against
+    /// `cost_model_id` and `billing`.
+    fn seed_active_default_five_hour_calibration(
+        conn: &mut rusqlite::Connection,
+        fit_nanos: i64,
+        cost_model_id: &str,
+        billing: &crate::domain::ids::BillingSemanticsId,
+    ) {
+        use crate::calibration::activation::{
+            ActivationActor, ActivationPolicy, ActivationRequest,
+        };
+        let scope = crate::store::calibration::CalibrationScope {
+            provider: crate::store::cost_model::ProviderKey::new("anthropic"),
+            plan_tier: crate::store::calibration::PlanTier::new("default"),
+            window_semantic_key: crate::domain::window::WindowSemanticKey::new("five_hour"),
+        };
+        let meter = crate::domain::ids::MeterSemanticsId::new("fixture-meter-v1");
+        let validity = crate::store::cost_model::ValidityInterval::new(
+            crate::domain::time::UtcTimestamp::from_unix_nanos(0),
+            crate::domain::time::UtcTimestamp::from_unix_nanos(i64::MAX),
+        )
+        .expect("the validity interval is ordered");
+        let fit = crate::domain::time::UtcTimestamp::from_unix_nanos(fit_nanos);
+        let experiment = crate::store::calibration::minimal_experiment(
+            "ov2f-experiment",
+            &scope,
+            &meter,
+            billing,
+            validity,
+            fit,
+        );
+        crate::store::calibration::insert_experiment(conn, &experiment)
+            .expect("the experiment must insert");
+        let calibration = crate::store::calibration::minimal_fixture(
+            "ov2f-calibration",
+            &scope,
+            &meter,
+            billing,
+            &crate::domain::provenance::CostModelId::new(cost_model_id),
+            crate::domain::credits::CreditsPerPercentagePoint::from_micros_per_point(100_000),
+            validity,
+            fit,
+        );
+        crate::store::calibration::insert_result(
+            conn,
+            &calibration,
+            &[crate::store::calibration::ExperimentId::new(
+                "ov2f-experiment",
+            )],
+        )
+        .expect("the calibration must insert");
+        let evidence =
+            |tag: &str| -> std::collections::BTreeSet<crate::domain::provenance::EvidenceId> {
+                [crate::domain::provenance::EvidenceId::new(format!(
+                    "fixture:{tag}"
+                ))]
+                .into_iter()
+                .collect()
+            };
+        let actor = ActivationActor::new("ov2f-test").expect("actor is non-empty");
+        let policy = ActivationPolicy::new(
+            "fixture",
+            crate::domain::credits::Credits::from_micros(0),
+            crate::store::calibration::ConditionNumber::from_micros(30_000_000),
+        )
+        .expect("policy version is non-empty");
+        let verdict = crate::calibration::contamination::ContaminationVerdict::clean();
+        crate::store::calibration::activate(
+            conn,
+            &crate::domain::provenance::WindowCalibrationId::new("ov2f-calibration"),
+            fit,
+            None,
+            &ActivationRequest {
+                actor: &actor,
+                policy: &policy,
+                training: &evidence("fitting"),
+                validation: &evidence("validation"),
+                contamination: &verdict,
+            },
+        )
+        .expect("the calibration must activate");
+    }
+
+    fn ov2f_usage() -> crate::domain::tokens::UsageVector {
+        crate::domain::tokens::UsageVector::new(
+            crate::domain::tokens::KnownTokenVector::new(
+                crate::domain::tokens::InputTokens::new(10),
+                crate::domain::tokens::OutputTokens::new(10),
+                crate::domain::tokens::CacheReadTokens::new(0),
+                crate::domain::tokens::CacheWriteTokens::new(0),
+            ),
+            std::collections::BTreeMap::new(),
+            crate::evidence::CoverageCompleteness::Complete,
+            crate::evidence::EvidenceQuality::Measured,
+        )
+    }
+
+    fn ov2f_credits() -> crate::evidence::Derivation<crate::domain::credits::Credits> {
+        crate::evidence::Derivation::Available(crate::evidence::Qualified::new(
+            crate::domain::credits::Credits::from_micros(1_000_000),
+            crate::evidence::CoverageCompleteness::Complete,
+            crate::evidence::EvidenceQuality::Measured,
+            crate::evidence::Provenance::new(["cost-model:fixture".to_string()]),
+        ))
+    }
+
+    fn ov2f_missing(derivation: &crate::report::WindowEquivalentDerivation) -> Vec<String> {
+        derivation
+            .missing()
+            .map(|facts| facts.iter().map(|fact| fact.as_str().to_string()).collect())
+            .unwrap_or_default()
+    }
+
+    /// `resolve()` itself records the health refusal a review-due stored
+    /// calibration causes, which is what turns spend's exit into the
+    /// not-current class (`aub-ov2f`). The planted negative is the same
+    /// ledger one second before the review instant: the group still refuses
+    /// (no cost model is active), but not for health, so nothing is recorded.
+    #[test]
+    fn spend_resolve_records_a_health_refusal_for_a_review_due_calibration() {
+        use crate::calibration::health::CalibrationHealth;
+        let (_dir, mut conn) = calibrate_fixture_db();
+        seed_active_default_five_hour_calibration(
+            &mut conn,
+            REVIEW_FIT_NANOS,
+            "fixture-cost-model",
+            &crate::domain::ids::BillingSemanticsId::new("fixture-billing-v1"),
+        );
+        let book = crate::valuation::RateBook::default();
+        let run_at = |offset: i64| {
+            let resolver = SpendWindowResolver {
+                conn: &conn,
+                active_cost_model: None,
+                rate_cards: &book,
+                window_key: "five_hour",
+                timestamp: crate::domain::time::UtcTimestamp::from_unix_nanos(
+                    review_instant_nanos() + offset,
+                ),
+                review_after: review_after_thirty_days(),
+                health_refusal: std::cell::Cell::new(None),
+                cost_model_mismatch: std::cell::RefCell::new(None),
+            };
+            let derivation = resolver
+                .resolve(Some("acct"), Some("anthropic"), None, None, &ov2f_usage())
+                .expect("the resolver must answer");
+            (ov2f_missing(&derivation), resolver.health_refusal.get())
+        };
+
+        let (missing, refusal) = run_at(0);
+        assert_eq!(refusal, Some(CalibrationHealth::ReviewDue));
+        assert!(
+            missing
+                .iter()
+                .any(|fact| fact.ends_with("calibration health is review_due")),
+            "{missing:?}"
+        );
+
+        let (missing, refusal) = run_at(-ONE_SECOND_NANOS);
+        assert_eq!(refusal, None);
+        assert_eq!(missing, vec!["active cost model".to_string()]);
+    }
+
+    /// A superseded cost model makes spend refuse by the calibration's health,
+    /// before any estimate or conversion (`aub-fdh3`), and it records the same
+    /// health refusal a review-due calibration does, so both exit in one class
+    /// (`aub-ov2f`). The planted negative is the same
+    /// ledger before the supersession: the group converts and records nothing.
+    #[test]
+    fn spend_resolve_records_a_health_refusal_for_a_superseded_cost_model() {
+        use crate::calibration::health::CalibrationHealth;
+        use crate::store::cost_model::{
+            anthropic_claude_messages_incomplete_v1, anthropic_claude_messages_v1,
+        };
+        let (_dir, mut conn) = calibrate_fixture_db();
+        let at = crate::domain::time::UtcTimestamp::from_unix_nanos(1_000);
+        let model = anthropic_claude_messages_v1(at);
+        crate::store::cost_model::activate(&mut conn, &model, at, None)
+            .expect("the cost model activates");
+        seed_active_default_five_hour_calibration(
+            &mut conn,
+            2_000,
+            model.id().as_str(),
+            model.billing_semantics_id(),
+        );
+        let book = crate::valuation::RateBook::default();
+        let credits = ov2f_credits();
+        let resolve = |conn: &rusqlite::Connection| {
+            let resolver = SpendWindowResolver {
+                conn,
+                active_cost_model: Some(&model),
+                rate_cards: &book,
+                window_key: "five_hour",
+                timestamp: crate::domain::time::UtcTimestamp::from_unix_nanos(10_000),
+                review_after: review_after_thirty_days(),
+                health_refusal: std::cell::Cell::new(None),
+                cost_model_mismatch: std::cell::RefCell::new(None),
+            };
+            let derivation = resolver
+                .resolve(
+                    Some("acct"),
+                    Some("anthropic"),
+                    None,
+                    Some(&credits),
+                    &ov2f_usage(),
+                )
+                .expect("the resolver must answer");
+            (derivation, resolver.health_refusal.get())
+        };
+
+        let (derivation, refusal) = resolve(&conn);
+        assert_eq!(refusal, None);
+        assert!(
+            matches!(
+                derivation,
+                crate::report::WindowEquivalentDerivation::Available(_)
+            ),
+            "{:?}",
+            ov2f_missing(&derivation)
+        );
+
+        let successor = anthropic_claude_messages_incomplete_v1(at);
+        crate::store::cost_model::activate(
+            &mut conn,
+            &successor,
+            crate::domain::time::UtcTimestamp::from_unix_nanos(5_000),
+            Some(model.id()),
+        )
+        .expect("the successor supersedes the model");
+        let (derivation, refusal) = resolve(&conn);
+        assert_eq!(refusal, Some(CalibrationHealth::Superseded));
+        assert!(
+            ov2f_missing(&derivation).contains(
+                &"current calibration for provider anthropic and window five_hour: calibration health is superseded"
+                    .to_string()
+            ),
+            "{:?}",
+            ov2f_missing(&derivation)
+        );
+    }
+
+    /// A current calibration fitted under a cost model other than the active
+    /// one, which nothing superseded, refuses the group and is recorded for
+    /// the not-current exit (`aub-fdh3`); before, `convert` refused it and the
+    /// command exited 0. The planted negative is the same ledger with the
+    /// calibration's own model active: it converts and records nothing.
+    #[test]
+    fn spend_resolve_records_a_cost_model_mismatch_for_the_not_current_exit() {
+        use crate::store::cost_model::{
+            anthropic_claude_messages_incomplete_v1, anthropic_claude_messages_v1,
+        };
+        let (_dir, mut conn) = calibrate_fixture_db();
+        let at = crate::domain::time::UtcTimestamp::from_unix_nanos(1_000);
+        let model = anthropic_claude_messages_v1(at);
+        crate::store::cost_model::activate(&mut conn, &model, at, None)
+            .expect("the cost model activates");
+        seed_active_default_five_hour_calibration(
+            &mut conn,
+            2_000,
+            model.id().as_str(),
+            model.billing_semantics_id(),
+        );
+        let other = anthropic_claude_messages_incomplete_v1(at);
+        let book = crate::valuation::RateBook::default();
+        let credits = ov2f_credits();
+        let resolve = |active: &crate::store::cost_model::CostModel| {
+            let resolver = SpendWindowResolver {
+                conn: &conn,
+                active_cost_model: Some(active),
+                rate_cards: &book,
+                window_key: "five_hour",
+                timestamp: crate::domain::time::UtcTimestamp::from_unix_nanos(10_000),
+                review_after: review_after_thirty_days(),
+                health_refusal: std::cell::Cell::new(None),
+                cost_model_mismatch: std::cell::RefCell::new(None),
+            };
+            let derivation = resolver
+                .resolve(
+                    Some("acct"),
+                    Some("anthropic"),
+                    None,
+                    Some(&credits),
+                    &ov2f_usage(),
+                )
+                .expect("the resolver must answer");
+            (
+                derivation,
+                resolver.health_refusal.get(),
+                resolver.cost_model_mismatch.take(),
+            )
+        };
+
+        let (derivation, health, mismatch) = resolve(&model);
+        assert_eq!((health, mismatch), (None, None));
+        assert!(
+            matches!(
+                derivation,
+                crate::report::WindowEquivalentDerivation::Available(_)
+            ),
+            "{:?}",
+            ov2f_missing(&derivation)
+        );
+
+        let (derivation, health, mismatch) = resolve(&other);
+        assert_eq!(health, None);
+        assert_eq!(mismatch, Some((model.id().clone(), other.id().clone())));
+        assert!(
+            ov2f_missing(&derivation).contains(&"cost model matches calibration".to_string()),
+            "{:?}",
+            ov2f_missing(&derivation)
+        );
+        let error = spend_cost_model_mismatch_error("five_hour", model.id(), other.id());
+        assert_eq!(
+            error.exit_class(),
+            crate::error::ExitClass::InsufficientEvidence
+        );
+    }
+
+    /// The stored health spend and can-run read compares billing semantics
+    /// with the active cost model (`aub-fdh3`): a calibration fitted under
+    /// other semantics is `inapplicable`, where one fitted under the model's
+    /// own is `current` on the same ledger and at the same instant.
+    #[test]
+    fn stored_window_calibration_health_is_inapplicable_under_other_billing_semantics() {
+        use crate::calibration::health::CalibrationHealth;
+        let model = crate::store::cost_model::anthropic_claude_messages_v1(
+            crate::domain::time::UtcTimestamp::from_unix_nanos(1_000),
+        );
+        let health_under = |billing: &crate::domain::ids::BillingSemanticsId| {
+            let (_dir, mut conn) = calibrate_fixture_db();
+            seed_active_default_five_hour_calibration(
+                &mut conn,
+                2_000,
+                model.id().as_str(),
+                billing,
+            );
+            let scope = crate::store::calibration::CalibrationScope {
+                provider: crate::store::cost_model::ProviderKey::new("anthropic"),
+                plan_tier: crate::store::calibration::PlanTier::new("default"),
+                window_semantic_key: crate::domain::window::WindowSemanticKey::new("five_hour"),
+            };
+            let at = crate::domain::time::UtcTimestamp::from_unix_nanos(10_000);
+            let Some(crate::store::calibration::ActiveCalibration::Scalar(calibration)) =
+                crate::store::calibration::load_active_at(&conn, &scope, at)
+                    .expect("the calibration loads")
+            else {
+                panic!("the seeded calibration is scalar and active");
+            };
+            stored_window_calibration_health(
+                &conn,
+                &calibration,
+                Some(&model),
+                review_after_thirty_days(),
+                at,
+            )
+            .expect("the health must compute")
+        };
+        assert_eq!(
+            health_under(model.billing_semantics_id()),
+            CalibrationHealth::Current
+        );
+        assert_eq!(
+            health_under(&crate::domain::ids::BillingSemanticsId::new(
+                "other-billing-v1"
+            )),
+            CalibrationHealth::Inapplicable
+        );
+    }
+
+    /// spend's exit for a not-current calibration is one class whatever the
+    /// health: review-due and superseded both map to `InsufficientEvidence`.
+    #[test]
+    fn spend_not_current_calibration_exits_in_one_class() {
+        use crate::calibration::health::CalibrationHealth;
+        for health in [CalibrationHealth::ReviewDue, CalibrationHealth::Superseded] {
+            let error = spend_not_current_calibration_error("five_hour", health);
+            let Error::InsufficientEvidence(message) = &error else {
+                panic!("expected InsufficientEvidence, got {error:?}");
+            };
+            assert!(message.contains(health.label()), "{message}");
+        }
+    }
+
+    /// The per-kind fixture is fitted at 2,000 ns; under a one-second horizon
+    /// it is due at this instant.
+    const PER_KIND_REVIEW_INSTANT_NANOS: i64 = 2_000 + ONE_SECOND_NANOS;
+
+    fn review_after_one_second() -> MonotonicDuration {
+        MonotonicDuration::from_seconds(1)
+    }
+
+    /// A per-kind calibration past its review instant makes spend refuse by
+    /// its health and record it for the not-current exit, as a scalar one
+    /// does (`aub-ov2f`, review finding D5). One nanosecond before, the same
+    /// ledger answers with the per-kind refusal and records nothing, which is
+    /// the negative a per-kind health hard-coded to `current` passes and the
+    /// due side fails.
+    #[test]
+    fn spend_resolve_refuses_a_review_due_per_kind_calibration_by_its_health() {
+        use crate::calibration::health::CalibrationHealth;
+        let (_dir, conn) = per_kind_active_ledger();
+        let book = crate::valuation::RateBook::default();
+        let run_at = |offset: i64| {
+            let resolver = SpendWindowResolver {
+                conn: &conn,
+                active_cost_model: None,
+                rate_cards: &book,
+                window_key: "five_hour",
+                timestamp: crate::domain::time::UtcTimestamp::from_unix_nanos(
+                    PER_KIND_REVIEW_INSTANT_NANOS + offset,
+                ),
+                review_after: review_after_one_second(),
+                health_refusal: std::cell::Cell::new(None),
+                cost_model_mismatch: std::cell::RefCell::new(None),
+            };
+            let derivation = resolver
+                .resolve(Some("acct"), Some("anthropic"), None, None, &ov2f_usage())
+                .expect("the resolver must answer");
+            (ov2f_missing(&derivation), resolver.health_refusal.get())
+        };
+
+        let (missing, refusal) = run_at(0);
+        assert_eq!(refusal, Some(CalibrationHealth::ReviewDue));
+        assert!(
+            missing
+                .iter()
+                .any(|fact| fact.ends_with("calibration health is review_due")),
+            "{missing:?}"
+        );
+
+        let (missing, refusal) = run_at(-1);
+        assert_eq!(refusal, None);
+        assert!(
+            missing.iter().any(|fact| fact.contains("per-kind")),
+            "{missing:?}"
+        );
+    }
+
+    /// can-run judges a per-kind window by its review instant: past it the
+    /// window is recorded not current for the report and for the exit, and
+    /// the exit is the not-current class naming `review_due`. One nanosecond
+    /// before, nothing is recorded and a refused report exits cleanly.
+    #[test]
+    fn can_run_judges_a_per_kind_window_by_its_review_instant() {
+        use crate::calibration::health::CalibrationHealth;
+        use crate::domain::quota::{QuotaFractionPpm, QuotaUsed};
+        use crate::domain::window::{
+            MeterWindow, NominalWindowDuration, QuantizationSemantics, ReportedResolution,
+            WindowScope, WindowSemanticKey,
+        };
+        let (_dir, conn) = per_kind_active_ledger();
+        let window = MeterWindow::new(
+            WindowSemanticKey::new("five_hour"),
+            WindowScope::AccountWide,
+            QuotaUsed::new(QuotaFractionPpm::new(100_000).unwrap()),
+            ReportedResolution::new(QuotaFractionPpm::new(10_000).unwrap()).unwrap(),
+            QuantizationSemantics::Exact,
+            crate::domain::time::UtcTimestamp::from_unix_nanos(18_000_000_000_000),
+            NominalWindowDuration::from_nanos(18_000_000_000_000),
+        );
+        let gather_at = |offset: i64| {
+            gather_window_calibrations(
+                &conn,
+                std::slice::from_ref(&window),
+                &crate::domain::window::ModelId::new("claude-opus"),
+                "default",
+                "anthropic",
+                None,
+                review_after_one_second(),
+                crate::domain::time::UtcTimestamp::from_unix_nanos(
+                    PER_KIND_REVIEW_INSTANT_NANOS + offset,
+                ),
+            )
+            .expect("the lookup must answer")
+        };
+        let key = WindowSemanticKey::new("five_hour");
+
+        let due = gather_at(0);
+        assert_eq!(
+            due.not_current.get(&key),
+            Some(&CalibrationHealth::ReviewDue)
+        );
+        let stale = due
+            .per_kind
+            .get(&key)
+            .expect("the per-kind window is recorded");
+        assert_eq!(stale.calibration_id, "promoted-mvcand-1");
+        assert_eq!(stale.health.label(), "review_due");
+        match can_run_not_current_calibration_exit(true, &due.not_current) {
+            Err(Error::InsufficientEvidence(message)) => {
+                assert!(
+                    message.contains("window five_hour: review_due"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected InsufficientEvidence, got {other:?}"),
+        }
+
+        let before = gather_at(-1);
+        assert!(before.not_current.is_empty());
+        assert_eq!(
+            before
+                .per_kind
+                .get(&key)
+                .map(|per_kind| per_kind.health.label()),
+            Some("current")
+        );
+        assert!(can_run_not_current_calibration_exit(true, &before.not_current).is_ok());
+    }
+
+    /// `calibrate history` labels a scalar and a per-kind calibration past
+    /// their review instant `review_due`, the health spend and can-run refuse
+    /// by (`aub-ov2f`); one nanosecond before, both read `current`.
+    #[test]
+    fn calibrate_history_labels_a_calibration_past_review_as_review_due() {
+        let (_scalar_dir, mut scalar_conn) = calibrate_fixture_db();
+        seed_active_default_five_hour_calibration(
+            &mut scalar_conn,
+            2_000,
+            "fixture-cost-model",
+            &crate::domain::ids::BillingSemanticsId::new("fixture-billing-v1"),
+        );
+        let (_per_kind_dir, per_kind_conn) = per_kind_active_ledger();
+        let labels_at = |offset: i64| {
+            let now = crate::domain::time::UtcTimestamp::from_unix_nanos(
+                PER_KIND_REVIEW_INSTANT_NANOS + offset,
+            );
+            let scalar = assemble_calibrate_history(&scalar_conn, review_after_one_second(), now)
+                .expect("history must assemble");
+            let per_kind =
+                assemble_calibrate_history(&per_kind_conn, review_after_one_second(), now)
+                    .expect("history must assemble");
+            (
+                scalar.entries[0].health_label.clone(),
+                per_kind.per_kind_entries[0].health_label.clone(),
+            )
+        };
+        assert_eq!(
+            labels_at(0),
+            ("review_due".to_string(), "review_due".to_string())
+        );
+        assert_eq!(
+            labels_at(-1),
+            ("current".to_string(), "current".to_string())
+        );
+    }
+
+    /// can-run names every not-current window in its exit, not only the first
+    /// in map order.
+    #[test]
+    fn can_run_not_current_exit_names_every_window() {
+        use crate::calibration::health::CalibrationHealth;
+        use crate::domain::window::WindowSemanticKey;
+        let not_current = std::collections::BTreeMap::from([
+            (
+                WindowSemanticKey::new("five_hour"),
+                CalibrationHealth::ReviewDue,
+            ),
+            (
+                WindowSemanticKey::new("seven_day"),
+                CalibrationHealth::Superseded,
+            ),
+        ]);
+        match can_run_not_current_calibration_exit(true, &not_current) {
+            Err(Error::InsufficientEvidence(message)) => {
+                assert!(
+                    message.contains("window five_hour: review_due"),
+                    "{message}"
+                );
+                assert!(
+                    message.contains("window seven_day: superseded"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected InsufficientEvidence, got {other:?}"),
+        }
+        assert!(can_run_not_current_calibration_exit(false, &not_current).is_ok());
+    }
+
+    /// can-run gives a per-kind window no credit constraint and marks it, so
+    /// the rate-card estimate does not stand in for a calibration that exists.
+    #[test]
+    fn can_run_marks_a_per_kind_window_and_bounds_nothing_with_it() {
+        use crate::domain::quota::{QuotaFractionPpm, QuotaUsed};
+        use crate::domain::window::{
+            MeterWindow, NominalWindowDuration, QuantizationSemantics, ReportedResolution,
+            WindowScope, WindowSemanticKey,
+        };
+        let (_dir, conn) = per_kind_active_ledger();
+        let window = MeterWindow::new(
+            WindowSemanticKey::new("five_hour"),
+            WindowScope::AccountWide,
+            QuotaUsed::new(QuotaFractionPpm::new(100_000).unwrap()),
+            ReportedResolution::new(QuotaFractionPpm::new(10_000).unwrap()).unwrap(),
+            QuantizationSemantics::Exact,
+            crate::domain::time::UtcTimestamp::from_unix_nanos(18_000_000_000_000),
+            NominalWindowDuration::from_nanos(18_000_000_000_000),
+        );
+        let gathered = gather_window_calibrations(
+            &conn,
+            std::slice::from_ref(&window),
+            &crate::domain::window::ModelId::new("claude-opus"),
+            "default",
+            "anthropic",
+            None,
+            MonotonicDuration::from_seconds(30 * 86_400),
+            crate::domain::time::UtcTimestamp::from_unix_nanos(4_000),
+        )
+        .expect("the lookup must answer");
+        assert!(gathered.scalar.is_empty());
+        assert!(
+            gathered
+                .per_kind
+                .contains_key(&WindowSemanticKey::new("five_hour"))
+        );
     }
 
     /// A scratch ledger for the `calibrate` unit tests: a migrated database in
@@ -11249,7 +15214,7 @@ usage_evidence = "measured"
         let args = calibrate_parse_begin(&rest).expect("begin args must parse");
         assert_eq!(args.plan_tier.as_deref(), Some("pro-5h"));
         assert_eq!(args.window, "five_hour");
-        assert_eq!(args.cost_model, "cm-1");
+        assert_eq!(args.cost_model.as_deref(), Some("cm-1"));
         assert_eq!(args.experiment.as_deref(), Some("exp-1"));
         assert!(args.assert_exclusive);
     }
@@ -11418,12 +15383,22 @@ usage_evidence = "measured"
         calibrate_activate_cost_model(&mut conn, false);
         let at = UtcTimestamp::from_unix_nanos(1_000_000_000);
         calibrate_insert_meter_chain(&conn, "work-a", "five_hour", at, 100_000);
-        let rest = calibrate_begin_rest(
+        let rest: Vec<String> = [
+            "--plan-tier",
             "pro-5h",
+            "--window",
             "five_hour",
+            "--cost-model",
             "anthropic-claude-messages-incomplete-v1",
+            "--expect-kinds",
+            "cache_write",
+            "--experiment",
             "exp-incomplete",
-        );
+            "--assert-exclusive",
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
         let args = calibrate_parse_begin(&rest).expect("begin args must parse");
         let clock = FakeClock::new(at);
         match calibrate_begin_validated(&conn, "anthropic", "work-a", &args, None, &clock) {
@@ -11433,6 +15408,179 @@ usage_evidence = "measured"
             ),
             other => panic!("expected Error::Usage, got {other:?}"),
         }
+    }
+
+    /// A joint premise needs no cost model: with no model in the ledger at
+    /// all, `begin` over two kinds records the run with the `none` sentinel.
+    #[test]
+    fn calibrate_begin_joint_two_kind_premise_records_without_a_cost_model() {
+        use crate::domain::time::{FakeClock, UtcTimestamp};
+        use crate::domain::tokens::TokenKind;
+        let (_scratch, conn) = calibrate_fixture_db();
+        let at = UtcTimestamp::from_unix_nanos(1_000_000_000);
+        calibrate_insert_meter_chain(&conn, "work-a", "five_hour", at, 100_000);
+        let rest: Vec<String> = [
+            "--plan-tier",
+            "pro-5h",
+            "--window",
+            "five_hour",
+            "--expect-kinds",
+            "input,output",
+            "--experiment",
+            "exp-joint-two",
+            "--assert-exclusive",
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        let args = calibrate_parse_begin(&rest).expect("begin args must parse without the flag");
+        assert_eq!(args.cost_model, None);
+        let clock = FakeClock::new(at);
+        let run = calibrate_begin_validated(&conn, "anthropic", "work-a", &args, None, &clock)
+            .expect("a joint begin with no cost model must work");
+        assert_eq!(
+            run.cost_model_id.as_str(),
+            crate::store::calibration_controlled::CONTROLLED_RUN_NO_COST_MODEL_ID
+        );
+        assert_eq!(
+            run.expected_token_kinds,
+            vec![TokenKind::Input, TokenKind::Output]
+        );
+    }
+
+    /// The same rule over all four kinds, and over the default premise when
+    /// `--expect-kinds` is omitted: both are joint fits, so both begin with
+    /// no cost model in the ledger.
+    #[test]
+    fn calibrate_begin_joint_four_kind_and_default_premises_record_without_a_cost_model() {
+        use crate::domain::time::{FakeClock, UtcTimestamp};
+        use crate::domain::tokens::TokenKind;
+        for (label, kinds_flag, expected) in [
+            (
+                "exp-joint-four",
+                Some("input,output,cache_read,cache_write"),
+                vec![
+                    TokenKind::Input,
+                    TokenKind::Output,
+                    TokenKind::CacheRead,
+                    TokenKind::CacheWrite,
+                ],
+            ),
+            (
+                "exp-joint-default",
+                None,
+                vec![
+                    TokenKind::Input,
+                    TokenKind::Output,
+                    TokenKind::CacheRead,
+                    TokenKind::CacheWrite,
+                ],
+            ),
+        ] {
+            let (_scratch, conn) = calibrate_fixture_db();
+            let at = UtcTimestamp::from_unix_nanos(1_000_000_000);
+            calibrate_insert_meter_chain(&conn, "work-a", "five_hour", at, 100_000);
+            let mut parts = vec![
+                "--plan-tier".to_string(),
+                "pro-5h".to_string(),
+                "--window".to_string(),
+                "five_hour".to_string(),
+            ];
+            if let Some(kinds) = kinds_flag {
+                parts.push("--expect-kinds".to_string());
+                parts.push(kinds.to_string());
+            }
+            parts.push("--experiment".to_string());
+            parts.push(label.to_string());
+            parts.push("--assert-exclusive".to_string());
+            let args =
+                calibrate_parse_begin(&parts).expect("begin args must parse without the flag");
+            let clock = FakeClock::new(at);
+            let run = calibrate_begin_validated(&conn, "anthropic", "work-a", &args, None, &clock)
+                .unwrap_or_else(|e| panic!("{label} must begin with no cost model: {e:?}"));
+            assert_eq!(
+                run.cost_model_id.as_str(),
+                crate::store::calibration_controlled::CONTROLLED_RUN_NO_COST_MODEL_ID,
+                "{label} must store the sentinel"
+            );
+            assert_eq!(run.expected_token_kinds, expected, "{label} premise");
+        }
+    }
+
+    /// A one-kind premise keeps the requirement: with no `--cost-model` the
+    /// command is refused naming the flag and saying why the univariate fit
+    /// needs it.
+    #[test]
+    fn calibrate_begin_one_kind_premise_refuses_without_a_cost_model() {
+        use crate::domain::time::{FakeClock, UtcTimestamp};
+        let (_scratch, conn) = calibrate_fixture_db();
+        let at = UtcTimestamp::from_unix_nanos(1_000_000_000);
+        calibrate_insert_meter_chain(&conn, "work-a", "five_hour", at, 100_000);
+        let rest: Vec<String> = [
+            "--plan-tier",
+            "pro-5h",
+            "--window",
+            "five_hour",
+            "--expect-kinds",
+            "output",
+            "--experiment",
+            "exp-single-no-model",
+            "--assert-exclusive",
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        let args = calibrate_parse_begin(&rest).expect("begin args must parse without the flag");
+        let clock = FakeClock::new(at);
+        match calibrate_begin_validated(&conn, "anthropic", "work-a", &args, None, &clock) {
+            Err(Error::Usage(message)) => {
+                assert!(
+                    message.contains("--cost-model"),
+                    "the refusal must name the flag: {message}"
+                );
+                assert!(
+                    message.contains("output"),
+                    "the refusal must name the expected kind: {message}"
+                );
+            }
+            other => panic!("expected Error::Usage, got {other:?}"),
+        }
+    }
+
+    /// A joint premise skips the expected-terms check: a named model missing
+    /// a term for an expected kind is still refused for one kind but accepted
+    /// for two or more, with the id recorded as given.
+    #[test]
+    fn calibrate_begin_joint_premise_accepts_a_model_missing_an_expected_term() {
+        use crate::domain::time::{FakeClock, UtcTimestamp};
+        let (_scratch, mut conn) = calibrate_fixture_db();
+        calibrate_activate_cost_model(&mut conn, false);
+        let at = UtcTimestamp::from_unix_nanos(1_000_000_000);
+        calibrate_insert_meter_chain(&conn, "work-a", "five_hour", at, 100_000);
+        let rest: Vec<String> = [
+            "--plan-tier",
+            "pro-5h",
+            "--window",
+            "five_hour",
+            "--cost-model",
+            "anthropic-claude-messages-incomplete-v1",
+            "--expect-kinds",
+            "input,cache_write",
+            "--experiment",
+            "exp-joint-incomplete",
+            "--assert-exclusive",
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        let args = calibrate_parse_begin(&rest).expect("begin args must parse");
+        let clock = FakeClock::new(at);
+        let run = calibrate_begin_validated(&conn, "anthropic", "work-a", &args, None, &clock)
+            .expect("a joint begin must accept the incomplete model as given");
+        assert_eq!(
+            run.cost_model_id.as_str(),
+            "anthropic-claude-messages-incomplete-v1"
+        );
     }
 
     #[test]
@@ -11750,6 +15898,7 @@ usage_evidence = "measured"
                 training: vec!["s-1".to_string(), "s-2".to_string()],
                 validation: vec!["s-3".to_string()],
                 max_residual_micros: 100_000,
+                max_residual_ppm: 10_000,
                 max_condition_micros: 30_000_000,
             }
         }
@@ -11823,7 +15972,9 @@ usage_evidence = "measured"
         let (_scratch, mut conn) = calibrate_fixture_db();
         calibrate_activate_cost_model(&mut conn, true);
         let now = fx::seed_active(&mut conn);
-        let report = assemble_calibrate_show(&conn, now).expect("show must assemble");
+        let report =
+            assemble_calibrate_show(&conn, MonotonicDuration::from_seconds(30 * 86_400), now)
+                .expect("show must assemble");
         assert_eq!(report.entries.len(), 1);
         let text = render_calibrate_show_report(&report);
         for expected in [
@@ -11870,8 +16021,14 @@ usage_evidence = "measured"
         insert_experiment(&conn, &fx::experiment("exp-32")).unwrap();
         let candidate = fx::result("wc-19", 1_038_000, 4_500, "ap-v1", 700);
         insert_result(&mut conn, &candidate, &[ExperimentId::new("exp-32")]).unwrap();
-        let report = assemble_calibrate_compare(&conn, "wc-19", "wc-17", now)
-            .expect("compare must assemble");
+        let report = assemble_calibrate_compare(
+            &conn,
+            "wc-19",
+            "wc-17",
+            MonotonicDuration::from_seconds(30 * 86_400),
+            now,
+        )
+        .expect("compare must assemble");
         assert_eq!(report.difference_bps, 380);
         assert!(!report.candidate_is_active);
         let text = render_calibrate_compare_report(&report);
@@ -11895,7 +16052,9 @@ usage_evidence = "measured"
         let (_scratch, mut conn) = calibrate_fixture_db();
         calibrate_activate_cost_model(&mut conn, true);
         let now = fx::seed_active(&mut conn);
-        let report = assemble_calibrate_show(&conn, now).expect("show must assemble");
+        let report =
+            assemble_calibrate_show(&conn, MonotonicDuration::from_seconds(30 * 86_400), now)
+                .expect("show must assemble");
         let entry = &report.entries[0];
         assert_eq!(entry.calibration_id, "wc-17");
         assert_eq!(entry.provider, "anthropic");
@@ -11944,8 +16103,14 @@ usage_evidence = "measured"
             "anthropic-claude-messages-incomplete-v1",
         );
         insert_result(&mut conn, &cal, &[ExperimentId::new("exp-40")]).unwrap();
-        let entry =
-            calibrate_show_entry_for(&conn, &cal, fx::ts(1_000), false).expect("entry must build");
+        let entry = calibrate_show_entry_for(
+            &conn,
+            &cal,
+            MonotonicDuration::from_seconds(30 * 86_400),
+            fx::ts(1_000),
+            false,
+        )
+        .expect("entry must build");
         assert!(entry.cost_model.cost_model_found);
         let missing: Vec<&str> = entry
             .cost_model
@@ -11971,7 +16136,9 @@ usage_evidence = "measured"
         let (_scratch, mut conn) = calibrate_fixture_db();
         calibrate_activate_cost_model(&mut conn, true);
         let now = fx::seed_active(&mut conn);
-        let report = assemble_calibrate_show(&conn, now).expect("show must assemble");
+        let report =
+            assemble_calibrate_show(&conn, MonotonicDuration::from_seconds(30 * 86_400), now)
+                .expect("show must assemble");
         let absent = render_calibrate_show_entry(&report.entries[0]);
         assert!(absent.contains("unknown kinds  none"), "{absent}");
         let mut present = report.entries[0].clone();
@@ -11997,7 +16164,9 @@ usage_evidence = "measured"
         args.actor = "operator".to_string();
         calibrate_activate_validated(&mut conn, &args, fx::ts(900))
             .expect("second activation must work");
-        let report = assemble_calibrate_history(&conn, now).expect("history must assemble");
+        let report =
+            assemble_calibrate_history(&conn, MonotonicDuration::from_seconds(30 * 86_400), now)
+                .expect("history must assemble");
         assert_eq!(report.entries.len(), 2);
         let first = &report.entries[0];
         assert_eq!(first.calibration_id, "wc-17");
@@ -12038,8 +16207,12 @@ usage_evidence = "measured"
         insert_experiment(&conn, &fx::experiment("exp-34")).unwrap();
         let provisional = fx::result("wc-provisional", 1_000_000, 4_200, "ap-v1", 500);
         insert_result(&mut conn, &provisional, &[ExperimentId::new("exp-34")]).unwrap();
-        let report =
-            assemble_calibrate_history(&conn, fx::ts(1_000)).expect("history must assemble");
+        let report = assemble_calibrate_history(
+            &conn,
+            MonotonicDuration::from_seconds(30 * 86_400),
+            fx::ts(1_000),
+        )
+        .expect("history must assemble");
         assert_eq!(report.entries.len(), 1);
         assert_eq!(report.entries[0].health_label, "provisional");
         assert!(report.entries[0].events.is_empty());
@@ -12147,12 +16320,22 @@ usage_evidence = "measured"
         let (_scratch, mut conn) = calibrate_fixture_db();
         calibrate_activate_cost_model(&mut conn, true);
         let now = fx::seed_active(&mut conn);
-        let show = assemble_calibrate_show(&conn, now).expect("show must assemble");
+        let show =
+            assemble_calibrate_show(&conn, MonotonicDuration::from_seconds(30 * 86_400), now)
+                .expect("show must assemble");
         fx::assert_no_bare_coefficient(&render_calibrate_show_report(&show));
-        let history = assemble_calibrate_history(&conn, now).expect("history must assemble");
+        let history =
+            assemble_calibrate_history(&conn, MonotonicDuration::from_seconds(30 * 86_400), now)
+                .expect("history must assemble");
         fx::assert_no_bare_coefficient(&render_calibrate_history_report(&history));
-        let compare = assemble_calibrate_compare(&conn, "wc-17", "wc-17", now)
-            .expect("self-compare must assemble");
+        let compare = assemble_calibrate_compare(
+            &conn,
+            "wc-17",
+            "wc-17",
+            MonotonicDuration::from_seconds(30 * 86_400),
+            now,
+        )
+        .expect("self-compare must assemble");
         assert_eq!(compare.difference_bps, 0);
         assert!(compare.candidate_is_active);
         let compare_text = render_calibrate_compare_report(&compare);
@@ -12165,6 +16348,7 @@ usage_evidence = "measured"
         let empty = CalibrateShowReport {
             metadata: show.metadata.clone(),
             entries: Vec::new(),
+            per_kind_entries: Vec::new(),
         };
         let empty_text = render_calibrate_show_report(&empty);
         assert!(empty_text.contains("no active calibration"), "{empty_text}");
@@ -12172,6 +16356,7 @@ usage_evidence = "measured"
         let empty_history = CalibrateHistoryReport {
             metadata: show.metadata.clone(),
             entries: Vec::new(),
+            per_kind_entries: Vec::new(),
         };
         fx::assert_no_bare_coefficient(&render_calibrate_history_report(&empty_history));
     }
@@ -12185,7 +16370,9 @@ usage_evidence = "measured"
         calibrate_activate_cost_model(&mut conn, true);
         let now = fx::seed_active(&mut conn);
         let run = RunId::new(now);
-        let show = assemble_calibrate_show(&conn, now).expect("show must assemble");
+        let show =
+            assemble_calibrate_show(&conn, MonotonicDuration::from_seconds(30 * 86_400), now)
+                .expect("show must assemble");
         let show_json = calibrate_show_json(&show, run.clone());
         let show_value: serde_json::Value =
             serde_json::from_str(&show_json).expect("show json must parse");
@@ -12203,7 +16390,9 @@ usage_evidence = "measured"
                 .contains(&serde_json::Value::String("exp-31".to_string()))
         );
         assert_eq!(entry["health"], "current");
-        let history = assemble_calibrate_history(&conn, now).expect("history must assemble");
+        let history =
+            assemble_calibrate_history(&conn, MonotonicDuration::from_seconds(30 * 86_400), now)
+                .expect("history must assemble");
         let history_json = calibrate_history_json(&history, run.clone());
         let history_value: serde_json::Value =
             serde_json::from_str(&history_json).expect("history json must parse");
@@ -12216,8 +16405,14 @@ usage_evidence = "measured"
             history_value["entries"][0]["events"][0]["actor"],
             "operator"
         );
-        let compare = assemble_calibrate_compare(&conn, "wc-17", "wc-17", now)
-            .expect("compare must assemble");
+        let compare = assemble_calibrate_compare(
+            &conn,
+            "wc-17",
+            "wc-17",
+            MonotonicDuration::from_seconds(30 * 86_400),
+            now,
+        )
+        .expect("compare must assemble");
         let compare_json = calibrate_compare_json(&compare, run.clone());
         let compare_value: serde_json::Value =
             serde_json::from_str(&compare_json).expect("compare json must parse");
@@ -12274,6 +16469,8 @@ usage_evidence = "measured"
             "--policy-version",
             "ap-v9",
             "--max-residual-micros=500",
+            "--max-residual-ppm",
+            "2500",
             "--max-condition-micros",
             "700",
         ]
@@ -12287,7 +16484,25 @@ usage_evidence = "measured"
         assert_eq!(args.validation, vec!["s-3".to_string()]);
         assert_eq!(args.policy_version.as_deref(), Some("ap-v9"));
         assert_eq!(args.max_residual_micros, 500);
+        assert_eq!(args.max_residual_ppm, 2_500);
         assert_eq!(args.max_condition_micros, 700);
+        let past_the_quota: Vec<String> = [
+            "wc-17",
+            "--training",
+            "s-1",
+            "--validation",
+            "s-3",
+            "--max-residual-ppm=1000001",
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        match calibrate_parse_activate(&past_the_quota) {
+            Err(Error::Usage(message)) => {
+                assert!(message.contains("--max-residual-ppm"), "{message}");
+            }
+            other => panic!("a bound past the whole quota must be refused, got {other:?}"),
+        }
         let missing: Vec<String> = ["wc-17".to_string()].to_vec();
         match calibrate_parse_activate(&missing) {
             Err(Error::Usage(message)) => assert!(message.contains("--training"), "{message}"),
@@ -12380,5 +16595,516 @@ usage_evidence = "measured"
         assert_eq!(window.quota_used.as_ppm().get(), 16_000);
         assert_eq!(window.reported_resolution_ppm.as_ppm().get(), 1_000);
         assert_eq!(window.quantization, QuantizationSemantics::RoundedToNearest);
+    }
+
+    /// One percent-of-window card for the five-hour window, in force from
+    /// 2026-01-01 with no end.
+    fn window_card(
+        id: i64,
+        token_class: crate::domain::rate_card::TokenClass,
+        rate_micros: i64,
+    ) -> crate::domain::rate_card::RateCard {
+        use crate::domain::rate_card::{
+            BillingBasis, CardQuality, Publication, QuotaWindowKind, RateCard, RateCardDraft,
+            RateDenomination, RateUnit, ReviewDuePolicy, WindowEstimate,
+        };
+        RateCard {
+            id,
+            imported_at: UtcTimestamp::from_unix_nanos(0),
+            draft: RateCardDraft {
+                vendor: "anthropic".to_string(),
+                model: "claude-sonnet-4".to_string(),
+                token_class,
+                rate_micros,
+                denomination: RateDenomination::Points(RateUnit::PercentagePoints),
+                billing_basis: BillingBasis::PercentOfWindowPerMillionTokens,
+                window_estimate: Some(WindowEstimate {
+                    window: QuotaWindowKind::FiveHour,
+                    unit: RateUnit::PercentagePoints,
+                    quality: CardQuality::Estimate,
+                }),
+                effective_start: crate::domain::time::UtcDate::parse("2026-01-01").unwrap(),
+                effective_end: None,
+                schedule: None,
+                publication: Publication {
+                    source: Some("test".to_string()),
+                    published_at: None,
+                },
+                review_due: ReviewDuePolicy::None,
+            },
+        }
+    }
+
+    /// A card for each of the four classes the seeded cost model prices:
+    /// input 3.00, output 15.00, cache read 0.30 and cache write 3.75 credits
+    /// per million tokens. Each ratio is `credits_micros * 100 / card_micros`:
+    /// 3_000_000 * 100 / 1_000_000 = 300, 15_000_000 * 100 / 3_000_000 = 500,
+    /// 300_000 * 100 / 100_000 = 300, 3_750_000 * 100 / 1_250_000 = 300.
+    fn four_window_cards() -> Vec<crate::domain::rate_card::RateCard> {
+        use crate::domain::rate_card::TokenClass;
+        vec![
+            window_card(1, TokenClass::Input, 1_000_000),
+            window_card(2, TokenClass::Output, 3_000_000),
+            window_card(3, TokenClass::CacheRead, 100_000),
+            window_card(4, TokenClass::CacheWrite5m, 1_250_000),
+        ]
+    }
+
+    fn estimate_from(
+        cards: Vec<crate::domain::rate_card::RateCard>,
+    ) -> Option<crate::report::can_run::WindowEstimate> {
+        let at = UtcTimestamp::from_unix_nanos(1_787_616_000_000_000_000);
+        estimate_window_constraint(
+            &crate::store::cost_model::anthropic_claude_messages_v1(at),
+            &crate::valuation::RateBook::new(cards),
+            "anthropic",
+            "claude-sonnet-4",
+            crate::domain::rate_card::QuotaWindowKind::FiveHour,
+            at,
+        )
+        .expect("the estimate composes")
+    }
+
+    #[test]
+    fn every_priced_class_carded_yields_the_ratio_range() {
+        let expected = crate::report::can_run::WindowEstimate::Available(
+            crate::report::can_run::WindowEstimateLookup {
+                rate_card_ids: vec![1, 2, 3, 4],
+                constraint: crate::advice::headroom::CalibratedWindowConstraint::current(
+                    crate::store::calibration::CoefficientUncertainty::new(
+                        crate::domain::credits::CreditsPerPercentagePoint::from_micros_per_point(
+                            300,
+                        ),
+                        crate::domain::credits::CreditsPerPercentagePoint::from_micros_per_point(
+                            500,
+                        ),
+                    )
+                    .unwrap(),
+                ),
+            },
+        );
+        assert_eq!(estimate_from(four_window_cards()), Some(expected));
+    }
+
+    /// The same fixture with the cache-write card removed: a range over the
+    /// other three classes would still be [300, 500], so only a refusal tells
+    /// the two apart.
+    #[test]
+    fn a_priced_class_without_a_card_refuses_naming_it() {
+        let mut cards = four_window_cards();
+        cards.retain(|card| card.id != 4);
+        assert_eq!(
+            estimate_from(cards),
+            Some(crate::report::can_run::WindowEstimate::Incomplete {
+                missing: vec![
+                    "no percent-of-window rate card for anthropic/claude-sonnet-4/cache_write_5m"
+                        .to_string()
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn no_card_of_this_basis_yields_nothing() {
+        assert_eq!(estimate_from(Vec::new()), None);
+    }
+
+    #[test]
+    fn credits_per_point_rounds_half_away_from_zero() {
+        // 300_000 * 100 / 700_000 = 42.857..., rounds to 43 (truncation gave 42).
+        assert_eq!(credits_per_point_from_estimate(300_000, 700_000), Some(43));
+        // 3 * 100 / 200 = 1.5 exactly, rounds away from zero to 2.
+        assert_eq!(credits_per_point_from_estimate(3, 200), Some(2));
+        // 3_000_000 * 100 / 1_000_000 = 300 exactly.
+        assert_eq!(
+            credits_per_point_from_estimate(3_000_000, 1_000_000),
+            Some(300)
+        );
+        // 1 * 100 / 200 = 0.5, rounds up to 1 rather than down to zero.
+        assert_eq!(credits_per_point_from_estimate(1, 200), Some(1));
+    }
+
+    #[test]
+    fn credits_per_point_refuses_a_zero_card_and_a_zero_ratio() {
+        assert_eq!(credits_per_point_from_estimate(3_000_000, 0), None);
+        // 1 * 100 / 300 = 0.333..., rounds to 0: an infinite headroom, refused.
+        assert_eq!(credits_per_point_from_estimate(1, 300), None);
+    }
+
+    /// The `can-run` usage line carries the bead-id form alongside the
+    /// by-hand form (`aub-og69`): `aub can-run --help` renders from this
+    /// same string, so pinning it here pins the help output too.
+    #[test]
+    fn can_run_options_help_carries_the_bead_id_form() {
+        let options = Command::CanRun
+            .options_help()
+            .expect("can-run documents its options");
+        assert!(options.contains("BEAD-ID"), "{options}");
+        assert!(options.contains("--task-kind"), "{options}");
+        assert!(options.contains("--task-model"), "{options}");
+    }
+
+    /// `aub can-run` takes the bead as a positional id: one positional parses
+    /// to the bead form, while `--task-kind` keeps parsing to the by-hand
+    /// form with the same required `--task-model` (`aub-og69`).
+    #[test]
+    fn can_run_bead_id_parses_as_a_positional_and_task_kind_keeps_working() {
+        let parsed =
+            parse_can_run_bead_or_kind_args(&strings(&["aub-1", "--task-model", "sonnet"]))
+                .expect("a positional bead id parses");
+        assert_eq!(parsed.target, CanRunBeadOrKind::BeadId("aub-1".to_string()));
+        assert_eq!(parsed.model, "sonnet");
+        assert!(!parsed.cached);
+
+        let parsed = parse_can_run_bead_or_kind_args(&strings(&[
+            "--task-kind",
+            "task",
+            "--task-model=sonnet",
+            "--cached",
+        ]))
+        .expect("the by-hand form keeps working");
+        assert_eq!(
+            parsed.target,
+            CanRunBeadOrKind::TaskKind("task".to_string())
+        );
+        assert!(parsed.cached);
+
+        let parsed =
+            parse_can_run_bead_or_kind_args(&strings(&["repo-a/aub-1", "--task-model", "opus"]))
+                .expect("the qualified form parses");
+        assert_eq!(
+            parsed.target,
+            CanRunBeadOrKind::BeadId("repo-a/aub-1".to_string())
+        );
+    }
+
+    /// A bead id and `--task-kind` together are a usage error naming both
+    /// (`aub-og69`); the planted negative is a parser that silently prefers
+    /// one, which would answer about a different population than the caller
+    /// named.
+    #[test]
+    fn can_run_bead_id_with_task_kind_names_both() {
+        let message = usage_message(parse_can_run_bead_or_kind_args(&strings(&[
+            "aub-1",
+            "--task-kind",
+            "task",
+            "--task-model",
+            "sonnet",
+        ])));
+        assert!(
+            message.contains("aub-1") && message.contains("--task-kind"),
+            "{message}"
+        );
+
+        let message = usage_message(parse_can_run_bead_or_kind_args(&strings(&[
+            "--task-model",
+            "sonnet",
+        ])));
+        assert!(
+            message.contains("--task-kind") && message.contains("bead id"),
+            "{message}"
+        );
+
+        let message = usage_message(parse_can_run_bead_or_kind_args(&strings(&[
+            "aub-1",
+            "aub-2",
+            "--task-model",
+            "sonnet",
+        ])));
+        assert!(message.contains("one bead id"), "{message}");
+
+        let message = usage_message(parse_can_run_bead_or_kind_args(&strings(&["aub-1"])));
+        assert!(message.contains("--task-model"), "{message}");
+
+        let message = usage_message(parse_can_run_bead_or_kind_args(&strings(&[
+            "aub-1",
+            "--task-model",
+            "sonnet",
+            "--bogus",
+        ])));
+        assert!(message.contains("--bogus"), "{message}");
+    }
+
+    fn can_run_bead_id_scratch(tag: &str) -> std::path::PathBuf {
+        static CAN_RUN_BEAD_ID_COUNTER: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let suffix = CAN_RUN_BEAD_ID_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "aub-can-run-bead-id-{tag}-{suffix}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn can_run_bead_id_tracker(
+        dir: &std::path::Path,
+        name: &str,
+        beads: &[&str],
+    ) -> crate::config::TrackerConfig {
+        let tracker_dir = dir.join(name);
+        std::fs::create_dir_all(&tracker_dir).unwrap();
+        crate::store::task_event::create_tracker_fixture(&tracker_dir.join("beads.db"), beads)
+            .unwrap();
+        crate::config::TrackerConfig {
+            name: name.to_string(),
+            kind: "local".to_string(),
+            path: tracker_dir,
+        }
+    }
+
+    fn can_run_bead_id_ledger(dir: &std::path::Path) -> rusqlite::Connection {
+        crate::store::test_schema::open_migrated(
+            &dir.join("ledger.db"),
+            &crate::store::connection::PragmaPolicy {
+                busy_timeout: crate::domain::time::MonotonicDuration::from_millis(100),
+            },
+        )
+    }
+
+    #[derive(Clone)]
+    struct CanRunBeadTaskReader(Vec<crate::attribution::TrackerTaskRecord>);
+
+    impl crate::attribution::TrackerTaskReader for CanRunBeadTaskReader {
+        fn read_tasks(&self) -> Result<Vec<crate::attribution::TrackerTaskRecord>, Error> {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// Seeds one identity row through the real candidate evidence path: the
+    /// given labels are the tracker's own, so the row carries exactly what
+    /// ingest would have derived. An empty label set mirrors a bead without
+    /// that label.
+    fn seed_can_run_bead_identity(
+        conn: &rusqlite::Connection,
+        source: &str,
+        native: &str,
+        labels: &[&str],
+    ) {
+        let reader = CanRunBeadTaskReader(vec![crate::attribution::TrackerTaskRecord {
+            native: native.to_owned(),
+            issue_type: "task".to_owned(),
+            labels: labels.iter().map(|label| (*label).to_owned()).collect(),
+        }]);
+        crate::store::task_identity::ingest_task_kind_candidates(
+            conn,
+            crate::domain::ids::SourceNamespace::new(source),
+            &reader,
+        )
+        .unwrap();
+        crate::store::task_identity::rebuild_task_identities(
+            conn,
+            &crate::attribution::TaskKindMapping::default_v1(),
+        )
+        .unwrap();
+    }
+
+    /// Resolution over two trackers: a bare id in both is an ambiguous usage
+    /// error naming both and asking for `<source>/<id>`, which then resolves;
+    /// an id in neither names the trackers searched (`aub-og69`).
+    #[test]
+    fn can_run_bead_id_resolution_matches_one_tracker_or_names_the_miss() {
+        let dir = can_run_bead_id_scratch("resolution");
+        let repo_a = can_run_bead_id_tracker(&dir, "repo-a", &["aub-1", "aub-2"]);
+        let repo_b = can_run_bead_id_tracker(&dir, "repo-b", &["aub-1", "aub-9"]);
+        let trackers = vec![repo_a, repo_b];
+
+        let message = usage_message(resolve_can_run_bead_id(&trackers, "aub-1"));
+        assert!(
+            message.contains("repo-a") && message.contains("repo-b"),
+            "{message}"
+        );
+        assert!(message.contains("<source>/<id>"), "{message}");
+
+        let resolved =
+            resolve_can_run_bead_id(&trackers, "repo-b/aub-1").expect("qualified resolves");
+        assert_eq!(resolved.source().as_str(), "repo-b");
+        assert_eq!(resolved.native().as_str(), "aub-1");
+
+        let resolved =
+            resolve_can_run_bead_id(&trackers, "aub-9").expect("unique bare id resolves");
+        assert_eq!(resolved.source().as_str(), "repo-b");
+        assert_eq!(resolved.native().as_str(), "aub-9");
+
+        let message = usage_message(resolve_can_run_bead_id(&trackers, "aub-nope"));
+        assert!(
+            message.contains("aub-nope")
+                && message.contains("repo-a")
+                && message.contains("repo-b"),
+            "{message}"
+        );
+
+        let message = usage_message(resolve_can_run_bead_id(&trackers, "repo-z/aub-1"));
+        assert!(
+            message.contains("repo-z") && message.contains("repo-a"),
+            "{message}"
+        );
+
+        let message = usage_message(resolve_can_run_bead_id(&trackers, "repo-a/aub-9"));
+        assert!(
+            message.contains("aub-9") && message.contains("repo-a"),
+            "{message}"
+        );
+    }
+
+    /// The derived cell comes from the ledger identity row: a labeled bead
+    /// lands in its own cell rather than the conservative default, and an
+    /// unlabeled bead lands exactly in the default, so the bead form and the
+    /// by-hand form agree there (`aub-og69`). The planted negative puts a
+    /// second bead in another cell and asserts the reported cell moves with
+    /// the labels.
+    #[test]
+    fn can_run_bead_id_derivation_reads_the_identity_cell() {
+        use crate::report::can_run_evidence::{
+            TaskHistoryGroup, TaskRoutingBreadth, TaskRoutingCell,
+        };
+        let dir = can_run_bead_id_scratch("derivation");
+        let conn = can_run_bead_id_ledger(&dir);
+        seed_can_run_bead_identity(
+            &conn,
+            "repo-b",
+            "aub-9",
+            &["size:S", "verify:local", "spec:closed"],
+        );
+        seed_can_run_bead_identity(&conn, "repo-b", "aub-plain", &[]);
+        seed_can_run_bead_identity(
+            &conn,
+            "repo-b",
+            "aub-other",
+            &["size:XL", "verify:external", "spec:open"],
+        );
+
+        let task_id = crate::domain::ids::TaskId::new(
+            crate::domain::ids::SourceNamespace::new("repo-b"),
+            crate::domain::ids::NativeTaskId::new("aub-9"),
+        );
+        let row = crate::store::task_identity::read_task_identity(&conn, &task_id)
+            .unwrap()
+            .expect("the seeded identity reads back");
+        let cell = TaskRoutingCell::from_identity(&row);
+        assert_eq!(
+            cell.group(),
+            TaskHistoryGroup::Cell {
+                breadth: TaskRoutingBreadth::SmallMedium,
+                verify: crate::attribution::TaskVerify::Local,
+                spec: crate::attribution::TaskSpec::Closed,
+            }
+        );
+        assert_ne!(cell, TaskRoutingCell::default());
+
+        let plain_id = crate::domain::ids::TaskId::new(
+            crate::domain::ids::SourceNamespace::new("repo-b"),
+            crate::domain::ids::NativeTaskId::new("aub-plain"),
+        );
+        let plain_row = crate::store::task_identity::read_task_identity(&conn, &plain_id)
+            .unwrap()
+            .expect("the unlabeled identity reads back");
+        assert_eq!(
+            TaskRoutingCell::from_identity(&plain_row),
+            TaskRoutingCell::default()
+        );
+
+        let other_id = crate::domain::ids::TaskId::new(
+            crate::domain::ids::SourceNamespace::new("repo-b"),
+            crate::domain::ids::NativeTaskId::new("aub-other"),
+        );
+        let other_row = crate::store::task_identity::read_task_identity(&conn, &other_id)
+            .unwrap()
+            .expect("the second identity reads back");
+        let other_cell = TaskRoutingCell::from_identity(&other_row);
+        assert_ne!(other_cell.group(), cell.group());
+        assert_eq!(other_cell.group().level(), "cell");
+    }
+
+    /// A bead with no identity row refuses in the usage class naming
+    /// `aub task ingest`, never the evidence class (`aub-og69`).
+    #[test]
+    fn can_run_bead_id_without_identity_names_ingest_in_the_usage_class() {
+        let dir = can_run_bead_id_scratch("missing-identity");
+        let conn = can_run_bead_id_ledger(&dir);
+        let missing = crate::domain::ids::TaskId::new(
+            crate::domain::ids::SourceNamespace::new("repo-a"),
+            crate::domain::ids::NativeTaskId::new("aub-2"),
+        );
+        assert!(
+            crate::store::task_identity::read_task_identity(&conn, &missing)
+                .unwrap()
+                .is_none()
+        );
+        match can_run_missing_identity_error("repo-a/aub-2") {
+            Error::Usage(message) => assert!(message.contains("aub task ingest"), "{message}"),
+            other @ (Error::Internal(_)
+            | Error::AuthRequired(_)
+            | Error::RemoteUnavailable(_)
+            | Error::Store(_)
+            | Error::InsufficientEvidence(_)
+            | Error::ThresholdNotMet(_)
+            | Error::IngestIncomplete(_)) => {
+                panic!("missing identity must be a usage error, got {other:?}")
+            }
+        }
+    }
+
+    /// The derived cell and its source bead id travel on both surfaces: the
+    /// text rendering names the bead, and the JSON envelope carries both the
+    /// bead id and the history group (`aub-og69`). The planted negative
+    /// clears the bead and asserts both surfaces stop naming it, so the
+    /// `--task-kind` form stays byte-identical.
+    #[test]
+    fn can_run_bead_id_appears_in_text_and_json_output() {
+        use crate::report::can_run_evidence::{TaskHistoryGroup, TaskRoutingCell};
+        let metadata = crate::report::models::ReportMetadata::new(
+            crate::domain::time::UtcTimestamp::from_unix_nanos(1_000_000_000),
+            crate::domain::time::UtcTimestamp::from_unix_nanos(1_000_000_000),
+            crate::report::models::LedgerGeneration::new(1),
+            None,
+        );
+        let refused = crate::report::can_run::CanRunOutcome::Refused(
+            crate::report::can_run::CanRunRefusalReport {
+                verdict: crate::advice::verdict::CanRunVerdictLabel::InsufficientEvidence,
+                missing: vec![crate::advice::verdict::CanRunMissingFact {
+                    subject: "task".to_string(),
+                    reason: "too few historical tasks".to_string(),
+                }],
+                attribution_quality: None,
+            },
+        );
+        let mut report = crate::report::can_run::CanRunReport::new(
+            metadata,
+            "task",
+            "work-primary",
+            "sonnet",
+            refused,
+            crate::report::ProvenanceGraph::default(),
+        );
+        report.task_bead = Some("repo-b/aub-9".to_string());
+        let group = TaskHistoryGroup::Cell {
+            breadth: crate::report::can_run_evidence::TaskRoutingBreadth::SmallMedium,
+            verify: crate::attribution::TaskVerify::Local,
+            spec: crate::attribution::TaskSpec::Closed,
+        };
+        assert_ne!(group, TaskRoutingCell::default().group());
+
+        let text = crate::presentation::render::render_can_run_report(&report);
+        assert!(text.contains("bead: repo-b/aub-9"), "{text}");
+
+        let run =
+            crate::logging::RunId::new(crate::domain::time::UtcTimestamp::from_unix_nanos(42));
+        let json = crate::presentation::json::can_run_json(&report, group, run);
+        crate::presentation::json::validate_can_run_report_json(&json)
+            .expect("the bead form validates its own contract");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+        assert_eq!(value["bead_id"], "repo-b/aub-9");
+        assert_eq!(value["history_level"], "cell");
+        assert_eq!(value["history_group"]["breadth"], "sm");
+
+        report.task_bead = None;
+        let plain_text = crate::presentation::render::render_can_run_report(&report);
+        assert!(!plain_text.contains("bead:"), "{plain_text}");
+        let run =
+            crate::logging::RunId::new(crate::domain::time::UtcTimestamp::from_unix_nanos(43));
+        let plain_json = crate::presentation::json::can_run_json(&report, group, run);
+        let plain: serde_json::Value = serde_json::from_str(&plain_json).expect("valid JSON");
+        assert!(plain["bead_id"].is_null(), "{plain}");
     }
 }

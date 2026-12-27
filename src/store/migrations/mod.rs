@@ -150,6 +150,18 @@ mod migration_0041;
 #[path = "0042_multivariate_coefficient_sign.rs"]
 mod migration_0042;
 
+#[path = "0043_rate_card_window_estimate.rs"]
+mod migration_0043;
+
+#[path = "0044_multivariate_calibration_result.rs"]
+mod migration_0044;
+
+#[path = "0045_codex_subagent_parent.rs"]
+pub(crate) mod migration_0045;
+
+#[path = "0046_task_routing_axes.rs"]
+mod migration_0046;
+
 /// Every migration this binary knows, in version order.
 ///
 /// The framework is exercised by its own tests with synthetic registries; this
@@ -198,5 +210,9 @@ pub fn registry() -> Vec<Migration> {
         migration_0040::migration(),
         migration_0041::migration(),
         migration_0042::migration(),
+        migration_0043::migration(),
+        migration_0044::migration(),
+        migration_0045::migration(),
+        migration_0046::migration(),
     ]
 }

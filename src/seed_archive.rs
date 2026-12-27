@@ -12,13 +12,32 @@ use sha2::{Digest, Sha256};
 use crate::domain::quota::{QuotaFractionPpm, QuotaUsed};
 use crate::domain::time::{MeasurementBasis, UtcTimestamp};
 use crate::error::Error;
-use crate::legacy_meter::LegacyWindow;
+
+/// One window of a seed capture, as the capture expressed it.
+///
+/// Separate from `LegacyWindow` because the two sources take opposite
+/// positions on a missing reset: the legacy importer quarantines the reading,
+/// while the seed capture omits `resetsAt` for a window that has not started
+/// yet, which the ledger already represents as a NULL reset. A shared
+/// non-optional field could only be satisfied by inventing an instant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeedArchiveWindow {
+    pub semantic_key: &'static str,
+    pub quota_used: QuotaUsed,
+    pub resets_at: Option<UtcTimestamp>,
+    pub nominal_duration_nanos: u64,
+}
 
 /// A successful seed capture record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeedArchiveSuccessRecord {
     pub source_file: String,
     pub source_line: u64,
+    /// The canonical vendor of the `reading.providers[]` entry this record was
+    /// built from. One source line carries several vendors, and each one is a
+    /// reading of a different account, so the vendor is what decides where the
+    /// record lands rather than the line's own `account` label.
+    pub vendor: String,
     pub received_at: UtcTimestamp,
     pub generated_at: UtcTimestamp,
     pub generated_at_original: String,
@@ -26,7 +45,7 @@ pub struct SeedArchiveSuccessRecord {
     pub plan: Option<String>,
     pub tool: Option<String>,
     pub tool_version: Option<String>,
-    pub windows: Vec<LegacyWindow>,
+    pub windows: Vec<SeedArchiveWindow>,
     pub raw_reading: String,
     pub measurement_basis: MeasurementBasis,
 }
@@ -36,6 +55,10 @@ pub struct SeedArchiveSuccessRecord {
 pub struct SeedArchiveFailureRecord {
     pub source_file: String,
     pub source_line: u64,
+    /// The canonical vendor of the line's own `account` label. A failed capture
+    /// carries no `reading`, so the line label is the only vendor evidence it
+    /// has.
+    pub vendor: String,
     pub received_at: UtcTimestamp,
     pub account: String,
     pub tool: Option<String>,
@@ -79,6 +102,13 @@ impl SeedArchiveRecord {
             Self::Failure(r) => &r.account,
         }
     }
+
+    pub fn vendor(&self) -> &str {
+        match self {
+            Self::Success(r) => &r.vendor,
+            Self::Failure(r) => &r.vendor,
+        }
+    }
 }
 
 /// A record quarantined due to parsing errors or partial write.
@@ -87,6 +117,19 @@ pub struct SeedArchiveQuarantine {
     pub source_file: String,
     pub source_line: u64,
     pub reason: String,
+}
+
+/// The vendor label a seed source spells, reduced to the one spelling the rest
+/// of the importer keys on. The capture tool wrote `anthropic` in its early
+/// files and `claude` afterwards, and both name the same vendor; nothing else
+/// is rewritten, so an unrecognised label stays itself and finds no mapping.
+pub fn canonical_vendor(label: &str) -> String {
+    let lowered = label.trim().to_ascii_lowercase();
+    if lowered == "anthropic" {
+        "claude".to_string()
+    } else {
+        lowered
+    }
 }
 
 /// Parsed seed archive source contents.
@@ -249,7 +292,7 @@ fn parse_file_content(
         let is_last = Some(line_idx) == last_non_empty_index;
 
         match parse_record_line(file_name, source_line, line, is_last) {
-            Ok(record) => records.push(record),
+            Ok(line_records) => records.extend(line_records),
             Err(reason) => {
                 records_quarantined += 1;
                 quarantined.push(SeedArchiveQuarantine {
@@ -264,12 +307,16 @@ fn parse_file_content(
     (records, records_read, records_quarantined, quarantined)
 }
 
+/// Every reading one source line carries, one record per `reading.providers[]`
+/// entry. The line's own `account` label decides nothing here: it is kept on
+/// each record as the label the capture wrote, and the entry's own vendor is
+/// what an importer resolves to an account.
 fn parse_record_line(
     file_name: &str,
     source_line: u64,
     line: &str,
     is_last: bool,
-) -> Result<SeedArchiveRecord, String> {
+) -> Result<Vec<SeedArchiveRecord>, String> {
     let value: serde_json::Value = serde_json::from_str(line).map_err(|_| {
         if is_last {
             "partial_trailing_line".to_string()
@@ -336,16 +383,17 @@ fn parse_record_line(
     if let Some(failure) = failure_opt {
         match failure {
             "spawn_failed" | "non_zero_exit" | "empty_output" => {
-                Ok(SeedArchiveRecord::Failure(SeedArchiveFailureRecord {
+                Ok(vec![SeedArchiveRecord::Failure(SeedArchiveFailureRecord {
                     source_file: file_name.to_string(),
                     source_line,
+                    vendor: canonical_vendor(&account),
                     received_at,
                     account,
                     tool,
                     tool_version,
                     failure_classification: failure.to_string(),
                     exit_code: exit_code_opt,
-                }))
+                })])
             }
             _ => Err("unknown_failure_class".to_string()),
         }
@@ -358,16 +406,17 @@ fn parse_record_line(
         } else {
             "non_zero_exit"
         };
-        Ok(SeedArchiveRecord::Failure(SeedArchiveFailureRecord {
+        Ok(vec![SeedArchiveRecord::Failure(SeedArchiveFailureRecord {
             source_file: file_name.to_string(),
             source_line,
+            vendor: canonical_vendor(&account),
             received_at,
             account,
             tool,
             tool_version,
             failure_classification: classification.to_string(),
             exit_code: Some(code),
-        }))
+        })])
     } else {
         Err("unrecognized_seed_record_shape".to_string())
     }
@@ -383,7 +432,7 @@ fn parse_success_record(
     tool_version: Option<String>,
     plan_fallback: Option<String>,
     reading_val: &serde_json::Value,
-) -> Result<SeedArchiveRecord, String> {
+) -> Result<Vec<SeedArchiveRecord>, String> {
     let (reading_obj, raw_reading): (serde_json::Map<String, serde_json::Value>, String) =
         match reading_val {
             serde_json::Value::String(s) => {
@@ -415,45 +464,65 @@ fn parse_success_record(
         .and_then(|v| v.as_array())
         .ok_or_else(|| "missing_providers".to_string())?;
 
-    // Match provider by account name or provider field
-    let provider_entry = providers
-        .iter()
-        .find(|p| {
-            p.get("provider")
-                .and_then(|v| v.as_str())
-                .map(|p_name| {
-                    p_name.eq_ignore_ascii_case(&account)
-                        || (account.eq_ignore_ascii_case("primary")
-                            && p_name.eq_ignore_ascii_case("claude"))
-                        || (account.eq_ignore_ascii_case("claude")
-                            && p_name.eq_ignore_ascii_case("claude"))
-                })
-                .unwrap_or(false)
-        })
-        .or_else(|| {
-            if providers.len() == 1 {
-                providers.first()
-            } else {
-                None
-            }
-        })
-        .ok_or_else(|| "provider_not_found".to_string())?;
+    // Every entry becomes a record. The line's `account` label names only the
+    // vendor the capture tool was invoked for; the other entries are readings
+    // of other vendors' accounts, and discarding them here is what lost the
+    // pre-native codex history the first time around.
+    let mut records = Vec::with_capacity(providers.len());
+    for provider_entry in providers {
+        let provider_obj = provider_entry
+            .as_object()
+            .ok_or_else(|| "provider_not_an_object".to_string())?;
 
-    let provider_obj = provider_entry
-        .as_object()
-        .ok_or_else(|| "provider_not_an_object".to_string())?;
+        let vendor_label = provider_obj
+            .get("provider")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .ok_or_else(|| "missing_provider_name".to_string())?;
 
-    let plan = provider_obj
-        .get("plan")
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .or(plan_fallback);
+        let plan = provider_obj
+            .get("plan")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .or_else(|| plan_fallback.clone());
 
-    let windows_arr = provider_obj
-        .get("windows")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| "missing_windows".to_string())?;
+        let windows_arr = provider_obj
+            .get("windows")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| "missing_windows".to_string())?;
 
+        let windows = parse_provider_windows(windows_arr)?;
+
+        records.push(SeedArchiveRecord::Success(SeedArchiveSuccessRecord {
+            source_file: file_name.to_string(),
+            source_line,
+            vendor: canonical_vendor(vendor_label),
+            received_at,
+            generated_at,
+            generated_at_original: generated_at_str.to_string(),
+            account: account.clone(),
+            plan,
+            tool: tool.clone(),
+            tool_version: tool_version.clone(),
+            windows,
+            raw_reading: raw_reading.clone(),
+            measurement_basis: MeasurementBasis::ProviderObserved,
+        }));
+    }
+
+    if records.is_empty() {
+        return Err("no_provider_entries".to_string());
+    }
+
+    Ok(records)
+}
+
+/// One provider entry's window array. Split out because a line now carries
+/// several entries and each parses its windows the same way.
+fn parse_provider_windows(
+    windows_arr: &[serde_json::Value],
+) -> Result<Vec<SeedArchiveWindow>, String> {
     let mut windows = Vec::new();
     for w_val in windows_arr {
         let w_obj = w_val
@@ -483,15 +552,15 @@ fn parse_success_record(
             .unwrap_or(default_window_seconds);
 
         let nominal_duration_nanos = window_seconds.saturating_mul(1_000_000_000);
+        // A capture omits `resetsAt` for a window that has not started, and an
+        // absent instant is not an instant: the ledger's own representation of
+        // an unstarted window is a NULL reset, so the omission travels as one
+        // rather than as `generated_at` plus the nominal length.
         let resets_at = match w_obj.get("resetsAt") {
             Some(val) => {
-                parse_reset_timestamp(val).ok_or_else(|| "invalid_resets_at".to_string())?
+                Some(parse_reset_timestamp(val).ok_or_else(|| "invalid_resets_at".to_string())?)
             }
-            None => UtcTimestamp::from_unix_nanos(
-                generated_at
-                    .unix_nanos()
-                    .saturating_add(nominal_duration_nanos as i64),
-            ),
+            None => None,
         };
 
         let semantic_key = match id {
@@ -500,28 +569,14 @@ fn parse_success_record(
             other => Box::leak(other.to_string().into_boxed_str()),
         };
 
-        windows.push(LegacyWindow {
+        windows.push(SeedArchiveWindow {
             semantic_key,
             quota_used,
             resets_at,
             nominal_duration_nanos,
         });
     }
-
-    Ok(SeedArchiveRecord::Success(SeedArchiveSuccessRecord {
-        source_file: file_name.to_string(),
-        source_line,
-        received_at,
-        generated_at,
-        generated_at_original: generated_at_str.to_string(),
-        account,
-        plan,
-        tool,
-        tool_version,
-        windows,
-        raw_reading,
-        measurement_basis: MeasurementBasis::ProviderObserved,
-    }))
+    Ok(windows)
 }
 
 fn parse_reset_timestamp(value: &serde_json::Value) -> Option<UtcTimestamp> {
@@ -560,4 +615,46 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn window_json(body: &str) -> Vec<serde_json::Value> {
+        vec![serde_json::from_str(body).expect("the fixture window must parse")]
+    }
+
+    #[test]
+    fn a_window_with_no_reset_parses_to_no_reset_instant() {
+        let windows = parse_provider_windows(&window_json(r#"{"id":"five_hour","percentUsed":0}"#))
+            .expect("a window with no resetsAt must parse");
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].resets_at, None);
+        assert_eq!(windows[0].nominal_duration_nanos, 18_000 * 1_000_000_000);
+    }
+
+    /// The planted negative of the positive above: the two windows differ only
+    /// in whether `resetsAt` is present, so a parser that invented an instant
+    /// for the absent case would make the two indistinguishable.
+    #[test]
+    fn a_present_reset_is_carried_through_unchanged() {
+        let windows = parse_provider_windows(&window_json(
+            r#"{"id":"five_hour","percentUsed":0,"resetsAt":"2026-08-29T18:35:03Z"}"#,
+        ))
+        .expect("a window with a resetsAt must parse");
+        assert_eq!(
+            windows[0].resets_at,
+            UtcTimestamp::parse_rfc3339("2026-08-29T18:35:03Z")
+        );
+    }
+
+    #[test]
+    fn an_unparseable_reset_still_fails_the_line() {
+        let error = parse_provider_windows(&window_json(
+            r#"{"id":"five_hour","percentUsed":0,"resetsAt":"not-a-time"}"#,
+        ))
+        .expect_err("an unparseable resetsAt must not be treated as absent");
+        assert_eq!(error, "invalid_resets_at");
+    }
 }

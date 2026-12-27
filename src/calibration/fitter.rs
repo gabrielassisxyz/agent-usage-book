@@ -14,6 +14,8 @@ use std::fmt;
 
 use rusqlite::Connection;
 
+use crate::calibration::contamination::ContaminationVerdict;
+use crate::calibration::multivariate_fit::{markers_by_session, retain_account_usage};
 use crate::calibration::settlement::SettlementPolicy;
 use crate::cost_model::convert as convert_usage;
 use crate::domain::credits::{Credits, CreditsPerPercentagePoint};
@@ -33,7 +35,10 @@ use crate::store::calibration::{
     insert_experiment, load_candidate, load_experiment, load_experiment_observations,
     load_experiment_usage, load_latest_experiment,
 };
-use crate::store::calibration_controlled::ControlledExperimentRun;
+use crate::store::calibration_controlled::{
+    ControlledExperimentId, ControlledExperimentRun, evaluate_contamination_for_run,
+    load_by_experiment_id as load_controlled_run, refuse_activation_for_contaminated_run,
+};
 use crate::store::calibration_multivariate::observations_for_run;
 use crate::store::cost_model::{ValidityInterval, load_active_at as load_active_cost_model_at};
 use crate::store::meter_evidence::observation_by_row_id;
@@ -876,16 +881,31 @@ pub fn aggregate_event_tokens(
     Ok(event_tokens)
 }
 
+/// A credit series and the sessions its account filter left out.
+type ScopedCreditSeries = (Vec<(UtcTimestamp, Credits)>, Vec<ExcludedSample>);
+
 /// The credits spent locally in an interval, one entry per usage event, sorted
 /// by time. Shared by the fitter and by promotion so a held-out residual is
 /// computed against the same credit arithmetic the coefficient was fitted on.
+///
+/// With an account, only the usage the session markers place on it is priced,
+/// by the rule the joint fit applies; the sessions no marker places anywhere
+/// come back as excluded samples. An uncontrolled experiment carries no
+/// account and passes none, which prices every event in the interval.
 fn credit_series(
     conn: &Connection,
     cost_model: &crate::store::cost_model::CostModel,
     from: UtcTimestamp,
     until: UtcTimestamp,
-) -> Result<Vec<(UtcTimestamp, Credits)>, Error> {
-    let event_tokens = aggregate_event_tokens(load_experiment_usage(conn, from, until)?)?;
+    account: Option<&str>,
+) -> Result<ScopedCreditSeries, Error> {
+    let mut usage = load_experiment_usage(conn, from, until)?;
+    let mut unattributed = Vec::new();
+    if let Some(account) = account {
+        let markers = markers_by_session(conn, &usage)?;
+        (usage, unattributed) = retain_account_usage(usage, &markers, account)?;
+    }
+    let event_tokens = aggregate_event_tokens(usage)?;
     let mut event_credits: Vec<(UtcTimestamp, Credits)> = Vec::new();
     for (_event_id, (ts, known)) in event_tokens {
         let usage = UsageVector::new(
@@ -912,7 +932,7 @@ fn credit_series(
         }
     }
     event_credits.sort_by_key(|(ts, _)| *ts);
-    Ok(event_credits)
+    Ok((event_credits, unattributed))
 }
 
 /// Pairs each stored reading with the credits spent up to its timestamp.
@@ -953,26 +973,39 @@ fn experiment_cost_model(
     })
 }
 
-/// The experiment's own observations as fit inputs.
+/// The experiment's own observations as fit inputs, read in the frame its fit
+/// read them in: a controlled run's readings on its account, known by
+/// `fitted_at`, priced against that account's usage alone; otherwise the
+/// provider-wide readings priced against every event. Also returns the
+/// sessions the account filter left out.
 fn experiment_fit_observations(
     conn: &Connection,
     experiment: &crate::store::calibration::CalibrationExperiment,
+    controlled_run: Option<&ControlledExperimentRun>,
     cost_model: &crate::store::cost_model::CostModel,
-) -> Result<Vec<FitObservation>, Error> {
-    let stored_obs = load_experiment_observations(conn, experiment)?;
+    fitted_at: UtcTimestamp,
+) -> Result<(Vec<FitObservation>, Vec<ExcludedSample>), Error> {
+    let stored_obs = match controlled_run {
+        Some(run) => observations_for_run(conn, run, fitted_at)?,
+        None => load_experiment_observations(conn, experiment)?,
+    };
     if stored_obs.is_empty() {
         return Err(Error::InsufficientEvidence(format!(
             "no meter observations found for experiment '{}'",
             experiment.id.as_str()
         )));
     }
-    let series = credit_series(
+    let (series, unattributed) = credit_series(
         conn,
         cost_model,
         experiment.validity.valid_from(),
         experiment.validity.valid_until(),
+        controlled_run.map(|run| run.account.as_str()),
     )?;
-    Ok(observations_with_cumulative_credits(stored_obs, &series))
+    Ok((
+        observations_with_cumulative_credits(stored_obs, &series),
+        unattributed,
+    ))
 }
 
 /// Executes fitting from the database and inserts the resulting candidate row immutably.
@@ -993,7 +1026,7 @@ pub fn fit_and_record_candidate(
     };
 
     let stored_obs = load_experiment_observations(conn, &experiment)?;
-    fit_observations_and_record(conn, &experiment, stored_obs, clock)
+    fit_observations_and_record(conn, &experiment, stored_obs, None, clock)
 }
 
 /// The refusal a controlled run that has not recorded `end` earns, shared by
@@ -1079,16 +1112,100 @@ pub fn fit_controlled_run_univariate_and_record(
     }
 
     let stored_obs = observations_for_run(conn, run, clock.now())?;
-    fit_observations_and_record(conn, &experiment, stored_obs, clock)
+    fit_observations_and_record(conn, &experiment, stored_obs, Some(&run.account), clock)
+}
+
+/// The credits the run's own account spent between `begin` and `end`, priced
+/// under the cost model in force when the run started: the local half of the
+/// flat-credits contamination signal. A ledger with no such cost model, or one
+/// that cannot price a kind the run spent, refuses as insufficient evidence
+/// rather than answering zero, which the signal would read as hidden traffic.
+pub fn controlled_run_local_credits(
+    conn: &Connection,
+    run: &ControlledExperimentRun,
+) -> Result<Credits, Error> {
+    let ended_at = run
+        .ended_at
+        .ok_or_else(|| still_running_refusal(run.id.as_str()))?;
+    let cost_model = load_active_cost_model_at(conn, run.started_at)?.ok_or_else(|| {
+        Error::InsufficientEvidence(format!(
+            "no active cost model at the start of controlled experiment '{}' to price its local credits",
+            run.id.as_str()
+        ))
+    })?;
+    let (series, _unattributed) = credit_series(
+        conn,
+        &cost_model,
+        run.started_at,
+        ended_at,
+        Some(&run.account),
+    )?;
+    Ok(Credits::from_micros(
+        series.iter().map(|(_, credits)| credits.micros()).sum(),
+    ))
+}
+
+/// The instant a run's contamination is evaluated at: `now`, cut short just
+/// before the reset of the window instance the controlled work ended in. A
+/// reading after that reset measures the next window, and its drop to the new
+/// window's usage is not settlement drift: on 2026-09-14 the session window of
+/// `cal-2026-09-14-bianca` reset 2.5 h after `end`, and an unbounded tail read
+/// the 910,000 ppm to 0 drop as extended settlement drift.
+pub fn contamination_evaluation_instant(
+    conn: &Connection,
+    run: &ControlledExperimentRun,
+    now: UtcTimestamp,
+) -> Result<UtcTimestamp, Error> {
+    let Some(ended_at) = run.ended_at else {
+        return Ok(now);
+    };
+    let window_reset = observations_for_run(conn, run, ended_at)?
+        .last()
+        .map(|reading| reading.resets_at)
+        .filter(|resets_at| *resets_at > ended_at);
+    Ok(match window_reset {
+        Some(resets_at) => now.min(UtcTimestamp::from_unix_nanos(
+            resets_at.unix_nanos().saturating_sub(1),
+        )),
+        None => now,
+    })
+}
+
+/// The run's contamination verdict as `fit` reports it and `activate` judges
+/// it: the ledger-backed detector over the run's own local credits, at the
+/// instant [`contamination_evaluation_instant`] bounds.
+pub fn evaluate_controlled_run_contamination(
+    conn: &Connection,
+    run: &ControlledExperimentRun,
+    now: UtcTimestamp,
+) -> Result<ContaminationVerdict, Error> {
+    let local_credits = controlled_run_local_credits(conn, run)?;
+    let at = contamination_evaluation_instant(conn, run, now)?;
+    evaluate_contamination_for_run(conn, run, local_credits, at)
+}
+
+/// The activation gate over the same evidence as
+/// [`evaluate_controlled_run_contamination`], refusing through the store's
+/// own contaminated-run refusal.
+pub fn refuse_contaminated_controlled_run(
+    conn: &Connection,
+    run: &ControlledExperimentRun,
+    now: UtcTimestamp,
+) -> Result<(), Error> {
+    let local_credits = controlled_run_local_credits(conn, run)?;
+    let at = contamination_evaluation_instant(conn, run, now)?;
+    refuse_activation_for_contaminated_run(conn, run, local_credits, at)
 }
 
 /// Turns stored readings into a candidate: the usage the experiment's validity
 /// brackets becomes cumulative credits under the cost model in force at its
 /// start, the fit runs over the pairs, and the candidate is recorded once.
+/// With an account, only that account's usage is priced.
 fn fit_observations_and_record(
     conn: &Connection,
     experiment: &CalibrationExperiment,
     stored_obs: Vec<crate::store::calibration::StoredFitObservation>,
+    account: Option<&str>,
     clock: &impl Clock,
 ) -> Result<FitResult, Error> {
     if stored_obs.is_empty() {
@@ -1098,16 +1215,18 @@ fn fit_observations_and_record(
         )));
     }
     let cost_model = experiment_cost_model(conn, experiment)?;
-    let series = credit_series(
+    let (series, unattributed) = credit_series(
         conn,
         &cost_model,
         experiment.validity.valid_from(),
         experiment.validity.valid_until(),
+        account,
     )?;
     let fit_observations = observations_with_cumulative_credits(stored_obs, &series);
 
     // Execute fit
     let mut result = fit(&fit_observations, experiment).map_err(|rej| rej.into_error())?;
+    result.excluded_samples.extend(unattributed);
 
     // Update knowledge time with the clock
     result.candidate.knowledge_time = clock.now();
@@ -1133,9 +1252,6 @@ pub const PROMOTION_VALIDATION_VERSION: &str = "v1";
 /// so `aub calibrate activate` with no `--policy-version` judges the result
 /// under the policy the promotion named.
 pub const PROMOTION_ACTIVATION_POLICY_VERSION: &str = "promote-v1";
-
-/// The bead that owns giving a joint multivariate candidate a result shape.
-const MULTIVARIATE_RESULT_SHAPE_BEAD: &str = "aub-multivariate-result-shape-2hvt";
 
 /// What a promotion was asked to record: which candidate, judged against which
 /// training and validation evidence.
@@ -1188,36 +1304,16 @@ pub fn promote_candidate(
 ) -> Result<PromotedCandidate, Error> {
     use crate::store::calibration::{
         EvidenceFingerprint, WindowCalibration, WindowCalibrationFields, insert_result,
-        load_observations_by_evidence, load_result, promoted_result_id,
+        load_result, promoted_result_id,
     };
 
-    let candidate = match load_candidate(conn, promotion.candidate_id)? {
-        Some(candidate) => candidate,
-        None => return Err(missing_candidate_error(conn, promotion.candidate_id)?),
-    };
-
-    if promotion.training.is_empty() {
-        return Err(Error::Usage(format!(
-            "promote '{}': --training names no evidence; a result records the evidence its coefficient was fitted from",
-            promotion.candidate_id.as_str()
-        )));
-    }
-    if promotion.validation.is_empty() {
-        return Err(Error::Usage(format!(
-            "promote '{}': --validation names no evidence; there is no held-out residual to compute and activation refuses a result without one",
-            promotion.candidate_id.as_str()
-        )));
-    }
-    crate::calibration::activation::check_evidence_disjoint(
-        promotion.training,
-        promotion.validation,
-    )
-    .map_err(|refusal| {
+    let candidate = load_candidate(conn, promotion.candidate_id)?.ok_or_else(|| {
         Error::Usage(format!(
-            "promote '{}': {refusal}",
+            "no calibration candidate '{}'; fit one with `aub calibrate fit`",
             promotion.candidate_id.as_str()
         ))
     })?;
+    check_promotion_evidence(promotion)?;
 
     // The recorded fitting evidence is the set the caller named, so it is only
     // honest if that set is the one the candidate was fitted from. The digest
@@ -1251,15 +1347,28 @@ pub fn promote_candidate(
         ))
     })?;
     let cost_model = experiment_cost_model(conn, &experiment)?;
+    // A controlled run shares its identifier with the experiment row its fit
+    // wrote, and its candidate was fitted on its own account's readings and
+    // usage; the refit and the held-out residual have to read the same frame.
+    let controlled_run =
+        load_controlled_run(conn, &ControlledExperimentId::new(experiment.id.as_str()))?;
+    let account = controlled_run.as_ref().map(|run| run.account.as_str());
 
     // A candidate row records the coefficient but not the method that produced
     // it, and a result must state both. Refitting the experiment recovers the
     // method, its parameters, the lag handling and the excluded samples, and
     // makes the promotion refuse a candidate that no longer reproduces rather
     // than dress a stale number in fresh validation metadata.
-    let training_observations = experiment_fit_observations(conn, &experiment, &cost_model)?;
-    let refit =
+    let (training_observations, unattributed) = experiment_fit_observations(
+        conn,
+        &experiment,
+        controlled_run.as_ref(),
+        &cost_model,
+        candidate.knowledge_time,
+    )?;
+    let mut refit =
         fit(&training_observations, &experiment).map_err(|rejection| rejection.into_error())?;
+    refit.excluded_samples.extend(unattributed);
     if refit.candidate.fitted != candidate.fitted || refit.candidate.inputs != candidate.inputs {
         return Err(Error::InsufficientEvidence(format!(
             "promote '{}': the recorded candidate fits {} micros/point over {} observations, and the evidence in the ledger now fits {} over {}",
@@ -1271,31 +1380,13 @@ pub fn promote_candidate(
         )));
     }
 
-    let stored_validation = load_observations_by_evidence(
+    let stored_validation = load_validation_observations(
         conn,
+        candidate.id.as_str(),
         &experiment.provider,
         &experiment.window_semantic_key,
         promotion.validation,
     )?;
-    let found: BTreeSet<EvidenceId> = stored_validation
-        .iter()
-        .map(|obs| obs.evidence_id.clone())
-        .collect();
-    let missing: Vec<&str> = promotion
-        .validation
-        .iter()
-        .filter(|id| !found.contains(*id))
-        .map(EvidenceId::as_str)
-        .collect();
-    if !missing.is_empty() {
-        return Err(Error::InsufficientEvidence(format!(
-            "promote '{}': the ledger holds no observation of provider '{}' window '{}' for validation evidence [{}]",
-            candidate.id.as_str(),
-            experiment.provider.as_str(),
-            experiment.window_semantic_key.as_str(),
-            missing.join(", "),
-        )));
-    }
 
     // The validation series is held out of the fit, so it lies outside the
     // experiment's own validity window; the credit series has to reach it for
@@ -1306,11 +1397,12 @@ pub fn promote_candidate(
         .max()
         .unwrap_or_else(|| experiment.validity.valid_until())
         .max(experiment.validity.valid_until());
-    let series = credit_series(
+    let (series, _) = credit_series(
         conn,
         &cost_model,
         experiment.validity.valid_from(),
         validation_until,
+        account,
     )?;
     let validation_observations = observations_with_cumulative_credits(stored_validation, &series);
     let held_out = crate::calibration::activation::held_out_residual(
@@ -1382,24 +1474,60 @@ pub fn promote_candidate(
     })
 }
 
-/// The refusal for an id that names no univariate candidate: a joint fit is a
-/// different refusal from a typo, because the joint candidate exists and has
-/// no scalar result shape to promote it into (PLAN.md 22.1).
-fn missing_candidate_error(conn: &Connection, id: &CandidateId) -> Result<Error, Error> {
-    let multivariate = crate::store::calibration_multivariate::load_multivariate_candidate(
-        conn,
-        &crate::store::calibration_multivariate::MultivariateCandidateId::new(id.as_str()),
-    )?;
-    if multivariate.is_some() {
-        return Ok(Error::Usage(format!(
-            "promote '{}': a joint candidate has no scalar result shape yet, because a result records one coefficient and a joint fit has one per token kind; reducing them through a cost model would reintroduce the assumption the joint fit exists to test. Tracked by {MULTIVARIATE_RESULT_SHAPE_BEAD}",
-            id.as_str()
+/// The evidence rules every promotion obeys, whichever shape it records: both
+/// sets are named, and they share no identifier.
+pub(crate) fn check_promotion_evidence(promotion: &CandidatePromotion<'_>) -> Result<(), Error> {
+    if promotion.training.is_empty() {
+        return Err(Error::Usage(format!(
+            "promote '{}': --training names no evidence; a result records the evidence its coefficient was fitted from",
+            promotion.candidate_id.as_str()
         )));
     }
-    Ok(Error::Usage(format!(
-        "no calibration candidate '{}'; fit one with `aub calibrate fit`",
-        id.as_str()
-    )))
+    if promotion.validation.is_empty() {
+        return Err(Error::Usage(format!(
+            "promote '{}': --validation names no evidence; there is no held-out residual to compute and activation refuses a result without one",
+            promotion.candidate_id.as_str()
+        )));
+    }
+    crate::calibration::activation::check_evidence_disjoint(
+        promotion.training,
+        promotion.validation,
+    )
+    .map_err(|refusal| {
+        Error::Usage(format!(
+            "promote '{}': {refusal}",
+            promotion.candidate_id.as_str()
+        ))
+    })
+}
+
+/// The validation observations a promotion names, refusing when the ledger
+/// holds none for some of them in the result's provider and window.
+pub(crate) fn load_validation_observations(
+    conn: &Connection,
+    candidate_id: &str,
+    provider: &crate::store::cost_model::ProviderKey,
+    window: &crate::domain::window::WindowSemanticKey,
+    validation: &BTreeSet<EvidenceId>,
+) -> Result<Vec<crate::store::calibration::StoredFitObservation>, Error> {
+    let stored = crate::store::calibration::load_observations_by_evidence(
+        conn, provider, window, validation,
+    )?;
+    let found: BTreeSet<&EvidenceId> = stored.iter().map(|obs| &obs.evidence_id).collect();
+    let missing: Vec<&str> = validation
+        .iter()
+        .filter(|id| !found.contains(id))
+        .map(EvidenceId::as_str)
+        .collect();
+    if !missing.is_empty() {
+        return Err(Error::InsufficientEvidence(format!(
+            "promote '{candidate_id}': the ledger holds no observation of provider '{}' window '{}' for validation evidence [{}]",
+            provider.as_str(),
+            window.as_str(),
+            missing.join(", "),
+        )));
+    }
+    Ok(stored)
 }
 
 #[cfg(test)]
@@ -2010,5 +2138,137 @@ mod tests {
             refusal.to_string(),
             still_running_refusal("exp-derived").to_string()
         );
+    }
+
+    /// One output-only usage event of `native`'s session, placed on `account`
+    /// by a launcher marker a second before it.
+    fn seed_account_spend(conn: &Connection, native: &str, account: &str, at: i64, output: u64) {
+        use crate::domain::ids::{NativeSessionId, SessionId, SourceNamespace};
+        use crate::store::session_account_marker::{
+            EvidenceDesignation, MarkerSource, NewSessionAccountMarker, insert_marker,
+        };
+        use crate::store::usage_component::{NewUsageComponent, insert_component};
+        use crate::store::usage_event::{NewUsageEvent, insert_event};
+        use crate::store::usage_occurrence::{NewUsageOccurrence, insert_occurrence};
+        use crate::transcripts::parser::ParserVersion;
+
+        insert_marker(
+            conn,
+            &NewSessionAccountMarker {
+                session_id: SessionId::new(
+                    SourceNamespace::new("claude-code"),
+                    NativeSessionId::new(native),
+                ),
+                observed_at: UtcTimestamp::from_unix_nanos(at - 1_000_000_000),
+                source_ordering_key: None,
+                logical_account: account.to_string(),
+                resolved_account_id: None,
+                marker_source: MarkerSource::new("hook"),
+                run_id: None,
+                evidence_designation: EvidenceDesignation::ExplicitLauncherOrHook,
+            },
+        )
+        .unwrap();
+        let canonical_id = format!("{native}-turn");
+        let ts = UtcTimestamp::from_unix_nanos(at);
+        let event_id = insert_event(
+            conn,
+            &NewUsageEvent {
+                canonical_event_id: &canonical_id,
+                session_id: Some(native),
+                event_timestamp: Some(ts),
+                model_id: Some("claude-opus"),
+                evidence_kind: "transcript",
+                source_provenance: "test",
+                parser_version: "v1",
+                created_at: ts,
+            },
+        )
+        .unwrap();
+        insert_component(
+            conn,
+            &NewUsageComponent {
+                event_id,
+                token_class: "output",
+                count: output,
+            },
+        )
+        .unwrap();
+        insert_occurrence(
+            conn,
+            &NewUsageOccurrence {
+                source_namespace: &SourceNamespace::new("claude-code"),
+                native_event_id: Some(&canonical_id),
+                parser_version: &ParserVersion::new("claude-code-1"),
+                heuristic_key: None,
+                source_file: &format!("corpus/{native}.jsonl"),
+                occurred_at_nanos: Some(at),
+                event_id: Some(event_id),
+                transcript_file_id: None,
+                source_location: None,
+                canonical_fingerprint: None,
+                identity_strength: None,
+                heuristic_algorithm_version: None,
+                canonical_payload_digest: None,
+            },
+        )
+        .unwrap();
+    }
+
+    /// The uncontrolled path passes no account and still prices every event in
+    /// the interval, whichever account its session runs on; naming one of the
+    /// two accounts keeps that account's event alone.
+    #[test]
+    fn the_credit_series_prices_every_account_unless_one_is_named() {
+        let scratch = ScratchDir::new();
+        let policy = crate::store::connection::PragmaPolicy {
+            busy_timeout: MonotonicDuration::from_millis(1000),
+        };
+        let mut conn = crate::store::test_schema::open_migrated(
+            &scratch.path().join("calibration.db"),
+            &policy,
+        );
+        let cost_model = crate::store::cost_model::seed_initial_cost_model(
+            &mut conn,
+            UtcTimestamp::from_unix_nanos(500_000_000_000),
+        )
+        .unwrap();
+        let first = 1_010_000_000_000;
+        let second = 1_020_000_000_000;
+        seed_account_spend(&conn, "session-alpha", "alpha", first, 200_000);
+        seed_account_spend(&conn, "session-beta", "beta", second, 3_000_000);
+        let from = UtcTimestamp::from_unix_nanos(1_000_000_000_000);
+        let until = UtcTimestamp::from_unix_nanos(1_100_000_000_000);
+
+        // 15 credits per million output tokens under the built-in model.
+        let (every_account, unattributed) =
+            credit_series(&conn, &cost_model, from, until, None).unwrap();
+        assert_eq!(
+            every_account,
+            vec![
+                (
+                    UtcTimestamp::from_unix_nanos(first),
+                    Credits::from_micros(3_000_000)
+                ),
+                (
+                    UtcTimestamp::from_unix_nanos(second),
+                    Credits::from_micros(45_000_000)
+                ),
+            ],
+            "with no account every event is priced, on either account"
+        );
+        assert!(unattributed.is_empty());
+
+        let (alpha_only, unattributed) =
+            credit_series(&conn, &cost_model, from, until, Some("alpha")).unwrap();
+        assert_eq!(
+            alpha_only,
+            vec![(
+                UtcTimestamp::from_unix_nanos(first),
+                Credits::from_micros(3_000_000)
+            )],
+            "naming an account keeps its own event alone"
+        );
+        assert!(unattributed.is_empty());
     }
 }

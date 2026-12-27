@@ -24,12 +24,13 @@
 //! `environment`, `file`, `default`.
 //!
 //! Scope, stated rather than left implicit: the four scalar sections (`state`,
-//! `sampling`, `freshness`, `coverage`) plus the doctor review horizons
-//! (`backup.review_after`, `drill.max_age`, `adapter_semantics.max_comparison_age`, and
-//! `doctor.meter_anomaly_horizon`) go through the full four-level order and are
+//! `sampling`, `freshness`, `coverage`) plus the review horizons
+//! (`backup.review_after`, `drill.max_age`, `adapter_semantics.max_comparison_age`,
+//! `doctor.meter_anomaly_horizon`, and `calibration.review_after`) go through
+//! the full four-level order and are
 //! individually provenance-tracked, since those are the keys
 //! whose default this project actually defends (`aub-zxf`'s decision). `accounts`,
-//! `transcripts`, `tracker` and `valuation.default_rate_book` are populated from the
+//! `transcripts`, `trackers`, `layout` and `valuation.default_rate_book` are populated from the
 //! file (or left absent) without flag/environment overrides: overriding a
 //! heterogeneous list, or a credential shape that varies by its own `kind` field,
 //! through one `--set` string is not a well-formed operation, and the adapters that
@@ -39,6 +40,7 @@
 mod duration;
 
 pub mod aliases;
+pub mod layout;
 pub mod models;
 
 use std::collections::BTreeMap;
@@ -54,6 +56,7 @@ use crate::error::Error;
 
 pub use aliases::AliasTable;
 pub use duration::{format_config_duration, parse_duration};
+pub use layout::LayoutRoots;
 pub use models::{ModelRule, ModelTable, PricedModel};
 
 /// Where a resolved value came from, in the order that decides a tie.
@@ -196,15 +199,81 @@ pub struct StateConfig {
 
 #[derive(Debug, Clone)]
 pub struct SamplingConfig {
+    /// How often the scheduler wakes and asks every account whether it is due.
+    /// It is the granularity of every other duration in this struct, never a
+    /// sampling rate of its own: a reset-edge lead or an ordinary cadence
+    /// shorter than one tick cannot be delivered, which
+    /// [`validate_sampling_schedule`] refuses rather than silently rounds.
+    /// Retained at `1m` by the aub-eun.13 review of the aub-eun.10 burn-in: at
+    /// a 5m cadence the measured inter-attempt interval held at 288 to 293
+    /// attempts per account per day over twelve days, so the tick delivered
+    /// every cadence it owed and a finer one would only cost wakeups.
     pub scheduler_tick: MonotonicDuration,
+    /// The ordinary cadence: how long after an account's last due instant the
+    /// next ordinary attempt is owed. It is the denominator the coverage
+    /// engine reconstructs an interval's expected opportunities from, so it is
+    /// recorded in every attempt's `sampling_policy_snapshot` row and a change
+    /// to it applies only to attempts after the new snapshot's effective
+    /// instant.
+    ///
+    /// Retained at `5m` by the aub-eun.13 review. Measured over 2026-09-07 to
+    /// 2026-09-18 on nine accounts: about 3,600 attempts each, attempt
+    /// coverage at the floor's ceiling on every reviewed 168h window, and only
+    /// four to ten inter-attempt gaps per account longer than 12 minutes in
+    /// the whole series. Nothing in the distribution asks for a faster cadence,
+    /// and a faster one buys provider requests against rate limits the burn-in
+    /// already saw bite (`gmail`, 2026-09-07).
     pub default_interval: MonotonicDuration,
+    /// How far before a known quota reset an extra attempt is owed, so the
+    /// window's final reading is captured before it rolls over. The lead must
+    /// strictly exceed [`Self::scheduler_tick`] or the window it opens can be
+    /// straddled by two consecutive ticks and the pre-reset reading lost with
+    /// nothing recorded.
+    ///
+    /// Retained at `2m` by the aub-eun.13 review. Measured against the three
+    /// Anthropic accounts over 2026-09-07 to 2026-09-18, whose reported reset
+    /// instants are stable enough to judge a lead by: the newest observation
+    /// preceding a reset was inside 2 minutes for 3,646 of 3,647 reset instants
+    /// on `bianca`, 1,935 of 1,937 on `gmail` and 6,976 of 7,016 on `primary`.
+    /// The Codex and opencode accounts miss that bound far more often, and the
+    /// cause is not the lead: they report reset instants faster than the
+    /// cadence can attend to them, so no lead can edge-sample every one.
     pub reset_edge_lead: MonotonicDuration,
+    /// The store timeout (aub-rqh2): it bounds the ledger connection's wait
+    /// for the writer slot and `aub backup verify`'s read of an archive. It
+    /// bounds no provider request -- every adapter carries its own fixed 5s
+    /// connect / 10s read / 15s total budget (docs/operations.md) -- and it is
+    /// not the lock wait a sampling tick refuses after: that is `busy_timeout`,
+    /// its own key, so raising this for a slow verifier never lengthens a
+    /// tick's lock wait.
+    ///
+    /// Retained at `5s` by the aub-eun.13 review. The burn-in's latency
+    /// distribution does not judge this key at all -- that was the error
+    /// aub-fhh9 corrected -- and the store path it does bound produced no
+    /// refusal in the series: every attempt started between 2026-09-14 and
+    /// 2026-09-19 reached a terminal result, so nothing was ever waiting on the
+    /// ledger when the timeout would have fired.
     pub request_timeout: MonotonicDuration,
     /// How long `aub sample` waits for the ledger's write slot before refusing
-    /// a tick. Its own key rather than `request_timeout`: that one bounds a
-    /// provider request, and an operator raising it for a slow provider must
-    /// not thereby lengthen a lock wait, nor push it past the store's bound.
+    /// a tick. Its own key rather than `request_timeout`: that one bounds the
+    /// ledger connection and the archive verifier, and an operator raising it
+    /// for a slow verifier must not thereby lengthen a lock wait, nor push it
+    /// past the store's bound.
     pub busy_timeout: MonotonicDuration,
+    /// The command horizon past which a sampling attempt with no terminal
+    /// result is classified as a collector interruption (aub-rqh2): the
+    /// projection reads it as `command_horizon`, so a resultless attempt older
+    /// than it is an interruption, not work still in flight. Defaults to the
+    /// 30s budget every provider adapter builds its requests under, so the
+    /// horizon does not fire while the adapter itself is still waiting. It
+    /// bounds no request; the adapters' own fixed budgets do.
+    ///
+    /// Confirmed at `30s` by the aub-eun.13 review, against the series that ran
+    /// after the change landed: of 13,404 successful attempts between
+    /// 2026-09-14 and 2026-09-19, four exceeded the 8s horizon this key used to
+    /// carry, the slowest at 12,037 ms, and none came within 18s of 30s. Those
+    /// four are exactly the readings the old value rendered as collector
+    /// interruptions while the request was still legitimately in flight.
     pub command_budget: MonotonicDuration,
     /// The most provider requests one sampling batch may keep in flight.
     /// Bounded so a machine with many configured accounts cannot open an
@@ -230,8 +299,10 @@ pub struct SamplingConfig {
     /// The longest the authentication backoff may hold an account past its
     /// last rejection (aub-x2je), in the same policy surface as
     /// `retry_after_cap` rather than as a constant. Six hours bounds a
-    /// permanently dead credential to about eleven attempts a day at a
-    /// five-minute cadence instead of 288, while a credential fixed at noon
+    /// permanently dead credential to four attempts a day at a five-minute
+    /// cadence instead of 288 -- measured by the aub-eun.13 review on `agy`,
+    /// which held at exactly four a day for the six days from 2026-09-13, and
+    /// again on `opencode` from 2026-09-18 -- while a credential fixed at noon
     /// still resumes the same day even if the change signal were missed;
     /// the normal path resumes at the next tick via the credential-context
     /// change, so the cap only bounds the un-fixed case.
@@ -270,12 +341,54 @@ pub struct IngestConfig {
 
 #[derive(Debug, Clone)]
 pub struct FreshnessConfig {
+    /// How old a meter reading may be before it is rendered `stale` rather than
+    /// `fresh`. It must strictly exceed the ordinary cadence plus one scheduler
+    /// tick, which is the soonest a replacement reading can arrive;
+    /// [`validate_sampling_schedule`] refuses anything shorter.
+    ///
+    /// Retained at `12m` by the aub-eun.13 review, and the evidence is that the
+    /// value barely matters inside its plausible range. Measured over
+    /// 2026-09-07 to 2026-09-18 on nine accounts, the share of wall-clock time
+    /// with no reading newer than the horizon moves from 0.53% at a 10m horizon
+    /// to 0.49% at 12m to 0.42% at 15m on a representative account: almost no
+    /// interval between successful readings lands in that band, because
+    /// staleness is produced by rare provider outages lasting an hour or more,
+    /// never by cadence jitter. `12m` is retained because it is the value that
+    /// tolerates exactly one fully missed cadence (2 x 5m + 2 x 1m) without
+    /// reporting a healthy sampler as stale.
     pub meter: MonotonicDuration,
 }
 
 #[derive(Debug, Clone)]
 pub struct CoverageConfig {
+    /// The floor `coverage` and `doctor` judge attempt coverage against: the
+    /// share of the opportunities the policy owed over the interval that were
+    /// actually attempted. A breach means the sampler did not try, which is a
+    /// collector fault rather than a provider one.
+    ///
+    /// Retained at `0.98` by the aub-eun.13 review. Over the six reviewed 168h
+    /// windows ending 2026-09-14 through 2026-09-19, every account with working
+    /// credentials attempted at least 97.9% of a naive cadence denominator and
+    /// `aub coverage` reported 100.0% on all ten for the burn-in period. The
+    /// two accounts that fell below were `agy` and `opencode`, each held by the
+    /// authentication backoff after its credentials failed -- which is the
+    /// breach this floor exists to raise, not a reason to lower it.
     pub attempt_floor: CoverageFloor,
+    /// The floor measurement coverage is judged against: the share of terminal
+    /// attempts that produced a usable reading. A breach means the provider
+    /// refused or the response was unusable, which is a different fault from
+    /// the one [`Self::attempt_floor`] catches, and the two are deliberately
+    /// separate numbers.
+    ///
+    /// Retained at `0.95` by the aub-eun.13 review, because the observed
+    /// distribution is bimodal and `0.95` sits in the empty band between its
+    /// two modes. Over the same six 168h windows, ordinary operation ran
+    /// between 98.6% and 99.8% on every account, while the one genuine provider
+    /// episode in the series -- the eleven-hour rate-limit block on `gmail`
+    /// starting 2026-09-07 -- drove that account's window to 92.3%. A floor
+    /// anywhere in between separates the two; `0.95` is retained as the value
+    /// already in force, and no window in the series lands between 92.3% and
+    /// 98.6% for it to misjudge.
     pub measurement_floor: CoverageFloor,
 }
 
@@ -314,6 +427,13 @@ pub struct BackupConfig {
     pub keep_weekly: usize,
     pub keep_monthly: usize,
     pub keep_yearly: usize,
+    /// Whether the scheduled invocation (`aub backup --scheduled`, the form
+    /// the shipped timer and cron entry call) performs a backup (aub-7xmr).
+    /// Default true, so a fresh machine's schedule protects it without
+    /// setup. Setting it false turns the scheduled run into a no-op that
+    /// names this key and exits zero, without touching the installed unit.
+    /// A manual `aub backup` never reads this key.
+    pub scheduled: bool,
 }
 
 /// The periodic restore drill's own review policy, the same shape as
@@ -343,6 +463,18 @@ pub struct AdapterSemanticsConfig {
     pub max_comparison_age: MonotonicDuration,
 }
 
+/// The review horizon for window calibrations (`aub-6omr`, PLAN.md 23.9), the
+/// same shape as [`BackupConfig`] and [`DrillConfig`] and for the same reason:
+/// `doctor` needs a configured threshold to turn the age of a calibration
+/// since its fit into a pass/review-due verdict. A config key rather than a
+/// column written at activation, so one value covers every calibration and it
+/// changes without a migration. Defaults to `30d`: a calibration older than
+/// that becomes `ReviewDue`.
+#[derive(Debug, Clone)]
+pub struct CalibrationConfig {
+    pub review_after: MonotonicDuration,
+}
+
 /// The thresholds `aub doctor` uses to distinguish current health from retained
 /// evidence. The 15-minute anomaly horizon spans several normal sampling cycles,
 /// so an ongoing detector fault remains visible while a corrected false-positive
@@ -350,6 +482,15 @@ pub struct AdapterSemanticsConfig {
 #[derive(Debug, Clone)]
 pub struct DoctorConfig {
     pub meter_anomaly_horizon: MonotonicDuration,
+}
+
+/// The transcript export's own options (`aub-xpfl`).
+#[derive(Debug, Clone)]
+pub struct ExportConfig {
+    /// The command `aub export transcript -c` pipes the markdown to, read
+    /// from the child's stdin. `wl-copy` names Wayland; a headless machine
+    /// sets this to its own clipboard command instead.
+    pub clipboard_command: String,
 }
 
 /// The Anthropic provider's own options (aub-79gp).
@@ -479,16 +620,28 @@ pub struct TranscriptConfig {
     pub name: String,
     pub root: PathBuf,
     pub pattern: String,
-    /// Which parser reads this source: `claude-code`, `codex`, `opencode` or `pi`. The name is
+    /// Which parser reads this source: `agy`, `claude-code`, `codex`, `opencode` or `pi`. The name is
     /// the operator's label and says nothing about the record shape, so the format
     /// is declared rather than guessed from a path.
     pub format: Option<String>,
     pub usage_evidence: Option<String>,
 }
 
+/// One configured task tracker (`aub-y5q9`). A machine reads more than one
+/// tracker, so `aub task ingest` walks every entry, each under its own
+/// source name.
 #[derive(Debug, Clone)]
 pub struct TrackerConfig {
+    /// The source namespace every event this tracker contributes carries into
+    /// `tracker_source` and `task_source`. Configured rather than derived from
+    /// the path, so moving a repository does not silently start a second
+    /// series: the name is the identity the ledger keys the tracker's history
+    /// on, and a name that changed would strand it.
+    pub name: String,
+    /// The operator's label for the tracker brand. `task ingest` reads the
+    /// same event schema from every configured tracker, so this stays a label.
     pub kind: String,
+    /// The tracker's own directory; `beads.db` beneath it is opened read-only.
     pub path: PathBuf,
 }
 
@@ -534,18 +687,25 @@ pub struct Config {
     /// Which vendor and priced model a stored model id is valued against
     /// (`aub-28py`), in the order the file listed the rules.
     pub models: ModelTable,
-    pub tracker: Option<TrackerConfig>,
+    /// Every tracker `aub task ingest` reads, in the file's own order
+    /// (`aub-y5q9`), each under its own source name.
+    pub trackers: Vec<TrackerConfig>,
     pub valuation: ValuationConfig,
     pub backup: BackupConfig,
     pub drill: DrillConfig,
     pub adapter_semantics: AdapterSemanticsConfig,
+    pub calibration: CalibrationConfig,
     pub doctor: DoctorConfig,
+    pub export: ExportConfig,
     pub anthropic: AnthropicConfig,
     pub antigravity: AntigravityConfig,
     /// Working-directory to logical project identity (`aub-lqe.12`).
     pub projects: AliasTable,
     /// Working-directory to logical repository identity (`aub-lqe.12`).
     pub repositories: AliasTable,
+    /// The checkout-layout roots project and repository resolve from when no
+    /// explicit alias matches (`aub-p07j`).
+    pub layout: LayoutRoots,
 }
 
 /// The section names and, one level down, the key names this project recognizes. An
@@ -565,16 +725,19 @@ const KNOWN_SECTIONS: &[&str] = &[
     "accounts",
     "transcripts",
     "models",
-    "tracker",
+    "trackers",
     "valuation",
     "backup",
     "drill",
     "adapter_semantics",
+    "calibration",
     "doctor",
+    "export",
     "anthropic",
     "antigravity",
     "projects",
     "repositories",
+    "layout",
 ];
 const STATE_KEYS: &[&str] = &["dir"];
 const SAMPLING_KEYS: &[&str] = &[
@@ -616,8 +779,8 @@ const CREDENTIAL_PROFILE_KEYS: &[&str] = &["kind", "ref"];
 const CREDENTIAL_FILE_KEYS: &[&str] = &["kind", "path"];
 const CREDENTIAL_ENV_KEYS: &[&str] = &["kind", "name"];
 const TRANSCRIPT_KEYS: &[&str] = &["name", "root", "pattern", "format", "usage_evidence"];
-const MODEL_KEYS: &[&str] = &["pattern", "vendor", "model"];
-const TRACKER_KEYS: &[&str] = &["kind", "path"];
+const MODEL_KEYS: &[&str] = &["pattern", "vendor", "model", "name"];
+const TRACKER_KEYS: &[&str] = &["name", "kind", "path"];
 const VALUATION_KEYS: &[&str] = &["default_rate_book"];
 const BACKUP_KEYS: &[&str] = &[
     "review_after",
@@ -626,12 +789,16 @@ const BACKUP_KEYS: &[&str] = &[
     "keep_weekly",
     "keep_monthly",
     "keep_yearly",
+    "scheduled",
 ];
 const DRILL_KEYS: &[&str] = &["max_age", "result"];
 const ADAPTER_SEMANTICS_KEYS: &[&str] = &["max_comparison_age"];
+const CALIBRATION_KEYS: &[&str] = &["review_after"];
 const DOCTOR_KEYS: &[&str] = &["meter_anomaly_horizon"];
+const EXPORT_KEYS: &[&str] = &["clipboard_command"];
 const ANTHROPIC_KEYS: &[&str] = &["refresh", "statusline"];
 const ANTIGRAVITY_KEYS: &[&str] = &["refresh"];
+const LAYOUT_KEYS: &[&str] = &["repositories", "worktrees", "ignore"];
 
 fn unknown_key_error(key: &str, file_display: &str) -> Error {
     Error::Usage(format!(
@@ -707,6 +874,28 @@ fn validate_distinct_credential_sources(accounts: &[AccountConfig]) -> Result<()
     Ok(())
 }
 
+/// Two configured trackers resolving to one source name (`aub-y5q9`). The
+/// name is the namespace every event is keyed under, so two entries that
+/// share one name would conflate the two trackers' histories in the ledger -
+/// exactly the collision per-tracker source names exist to prevent. The
+/// failure belongs to configuration, where it is a usage error naming both
+/// indexes, rather than to the first ingest, where it would be silently
+/// dropped rows.
+fn validate_distinct_tracker_names(trackers: &[TrackerConfig]) -> Result<(), Error> {
+    for (index, first) in trackers.iter().enumerate() {
+        for (offset, second) in trackers[index + 1..].iter().enumerate() {
+            if first.name == second.name {
+                return Err(Error::Usage(format!(
+                    "trackers[{index}] and trackers[{}] both use the name '{}': each tracker's events are keyed under its own name, so two entries must not share one",
+                    index + 1 + offset,
+                    first.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Renders a config file path for error messages with the home directory
 /// collapsed to `~`, so a default error never prints an absolute home path
 /// (aub-xus.8). A path outside the home directory is left as it is.
@@ -731,10 +920,128 @@ fn check_keys(
     Ok(())
 }
 
+/// Rejects the combinations of scheduler tick, ordinary cadence, reset-edge lead
+/// and meter freshness horizon that describe a schedule the sampler cannot
+/// deliver (aub-eun.13). Each rule below is an impossibility, not a preference:
+/// a tight-but-deliverable schedule is the operator's business, and only a
+/// schedule whose own terms contradict each other is refused here.
+///
+/// The three rules, and what makes each one impossible rather than merely tight:
+///
+/// 1. The reset-edge lead must strictly exceed the scheduler tick. The lead is
+///    the window in which a reset-edge attempt is owed, and the sampler only
+///    evaluates due-ness once per tick, so a lead at or below the tick has a
+///    window two consecutive ticks can straddle without ever landing inside it.
+///    The pre-reset reading is then lost for that reset with no failure
+///    recorded anywhere.
+/// 2. The ordinary cadence must be at least the scheduler tick. A cadence below
+///    the tick cannot be honoured by a scheduler that wakes on the tick; it
+///    silently degrades to the tick, so the recorded policy and the delivered
+///    schedule disagree, and every coverage denominator computed from the
+///    recorded cadence over-counts what was ever owed.
+/// 3. The meter freshness horizon must strictly exceed cadence plus tick. A
+///    reading goes stale after the horizon, and the soonest the next reading
+///    can arrive is one cadence plus up to one tick of scheduler granularity.
+///    A horizon at or below that sum reports a stale meter in steady state
+///    while the sampler is working perfectly, which is exactly the wrong-number
+///    failure this project exists to prevent.
+///
+/// The shipped defaults (1m tick, 5m cadence, 2m lead, 12m horizon) clear all
+/// three with room: the horizon is 12m against a 6m minimum, which is the
+/// headroom that absorbs one fully missed cadence.
+fn validate_sampling_schedule(
+    sampling: &SamplingConfig,
+    freshness: &FreshnessConfig,
+) -> Result<(), Error> {
+    let tick = sampling.scheduler_tick;
+    let cadence = sampling.default_interval;
+    let lead = sampling.reset_edge_lead;
+    let horizon = freshness.meter;
+
+    if lead.as_nanos() <= tick.as_nanos() {
+        return Err(Error::Usage(format!(
+            "sampling.reset_edge_lead ({}) must be longer than sampling.scheduler_tick ({}): a lead no longer than one tick can be stepped over entirely, losing the pre-reset reading",
+            format_config_duration(lead),
+            format_config_duration(tick)
+        )));
+    }
+    if cadence.as_nanos() < tick.as_nanos() {
+        return Err(Error::Usage(format!(
+            "sampling.default_interval ({}) must be at least sampling.scheduler_tick ({}): the scheduler wakes once per tick and cannot deliver a shorter cadence",
+            format_config_duration(cadence),
+            format_config_duration(tick)
+        )));
+    }
+    let soonest_next_reading = cadence.as_nanos().saturating_add(tick.as_nanos());
+    if horizon.as_nanos() <= soonest_next_reading {
+        return Err(Error::Usage(format!(
+            "freshness.meter ({}) must be longer than sampling.default_interval ({}) plus sampling.scheduler_tick ({}): a shorter horizon reports every reading stale before the next one can be taken",
+            format_config_duration(horizon),
+            format_config_duration(cadence),
+            format_config_duration(tick)
+        )));
+    }
+    Ok(())
+}
+
 /// Rejects every key not on this project's known list, walked over the whole parsed
 /// file rather than only the sections this bead resolves scalar-by-scalar, so a typo
 /// anywhere in the file is caught here rather than silently ignored.
 fn validate_known_keys(table: &toml::Table, file_display: &str) -> Result<(), Error> {
+    // The trackers shape is decided before the section-name walk: a singular
+    // `[tracker]` table is not a known section, so the generic walk would
+    // report an unknown key without saying what the plural shape is, which is
+    // the one thing the error exists to say (aub-y5q9).
+    match table.get("trackers") {
+        Some(toml::Value::Array(entries)) => {
+            for (index, entry) in entries.iter().enumerate() {
+                let Some(entry) = entry.as_table() else {
+                    return Err(Error::Usage(format!(
+                        "trackers[{index}]: every entry must be a table with name, kind and path"
+                    )));
+                };
+                check_keys(entry, TRACKER_KEYS, "trackers[]", file_display)?;
+                for key in ["name", "kind", "path"] {
+                    match entry.get(key) {
+                        Some(toml::Value::String(_)) => {}
+                        Some(_) => {
+                            return Err(Error::Usage(format!("trackers[].{key} must be a string")));
+                        }
+                        None => {
+                            return Err(missing_key_error(
+                                &format!("trackers[{index}].{key}"),
+                                file_display,
+                            ));
+                        }
+                    }
+                }
+                if entry
+                    .get("name")
+                    .and_then(toml::Value::as_str)
+                    .unwrap_or("")
+                    .is_empty()
+                {
+                    return Err(Error::Usage(format!(
+                        "trackers[{index}].name must be a non-empty string: it is the source namespace every event this tracker contributes is keyed under"
+                    )));
+                }
+            }
+        }
+        Some(_) => {
+            return Err(Error::Usage(
+                "trackers must be an array of tables ([[trackers]] with name, kind and path); [tracker] names one tracker, and task ingest reads every configured tracker"
+                    .to_string(),
+            ));
+        }
+        None => {}
+    }
+    if let Some(toml::Value::Table(_)) = table.get("tracker") {
+        return Err(Error::Usage(
+            "[tracker] is not a valid section; write [[trackers]], one entry per tracker, each with name, kind and path"
+                .to_string(),
+        ));
+    }
+
     check_keys(table, KNOWN_SECTIONS, "", file_display)?;
 
     if let Some(t) = table.get("state").and_then(toml::Value::as_table) {
@@ -767,9 +1074,6 @@ fn validate_known_keys(table: &toml::Table, file_display: &str) -> Result<(), Er
     if let Some(t) = table.get("reconciliation").and_then(toml::Value::as_table) {
         check_keys(t, RECONCILIATION_KEYS, "reconciliation", file_display)?;
     }
-    if let Some(t) = table.get("tracker").and_then(toml::Value::as_table) {
-        check_keys(t, TRACKER_KEYS, "tracker", file_display)?;
-    }
     if let Some(t) = table.get("valuation").and_then(toml::Value::as_table) {
         check_keys(t, VALUATION_KEYS, "valuation", file_display)?;
     }
@@ -785,14 +1089,23 @@ fn validate_known_keys(table: &toml::Table, file_display: &str) -> Result<(), Er
     {
         check_keys(t, ADAPTER_SEMANTICS_KEYS, "adapter_semantics", file_display)?;
     }
+    if let Some(t) = table.get("calibration").and_then(toml::Value::as_table) {
+        check_keys(t, CALIBRATION_KEYS, "calibration", file_display)?;
+    }
     if let Some(t) = table.get("doctor").and_then(toml::Value::as_table) {
         check_keys(t, DOCTOR_KEYS, "doctor", file_display)?;
+    }
+    if let Some(t) = table.get("export").and_then(toml::Value::as_table) {
+        check_keys(t, EXPORT_KEYS, "export", file_display)?;
     }
     if let Some(t) = table.get("anthropic").and_then(toml::Value::as_table) {
         check_keys(t, ANTHROPIC_KEYS, "anthropic", file_display)?;
     }
     if let Some(t) = table.get("antigravity").and_then(toml::Value::as_table) {
         check_keys(t, ANTIGRAVITY_KEYS, "antigravity", file_display)?;
+    }
+    if let Some(t) = table.get("layout").and_then(toml::Value::as_table) {
+        check_keys(t, LAYOUT_KEYS, "layout", file_display)?;
     }
     if let Some(accounts) = table.get("accounts").and_then(toml::Value::as_array) {
         for account in accounts {
@@ -850,8 +1163,8 @@ fn validate_known_keys(table: &toml::Table, file_display: &str) -> Result<(), Er
                     ));
                 };
                 check_keys(entry, MODEL_KEYS, "models[]", file_display)?;
-                for key in MODEL_KEYS {
-                    match entry.get(*key) {
+                for key in ["pattern", "vendor", "model"] {
+                    match entry.get(key) {
                         Some(toml::Value::String(_)) => {}
                         Some(_) => {
                             return Err(Error::Usage(format!("models[].{key} must be a string")));
@@ -863,6 +1176,11 @@ fn validate_known_keys(table: &toml::Table, file_display: &str) -> Result<(), Er
                             ));
                         }
                     }
+                }
+                if let Some(value) = entry.get("name")
+                    && !matches!(value, toml::Value::String(_))
+                {
+                    return Err(Error::Usage("models[].name must be a string".to_string()));
                 }
             }
         }
@@ -1322,12 +1640,15 @@ pub fn resolve(
             &file_display,
             &mut provenance,
         )?,
+        // The 30s budget every provider adapter builds its requests under
+        // (aub-rqh2), so a resultless attempt is read as a collector
+        // interruption only after the request itself would have given up.
         command_budget: resolve_duration(
             "sampling.command_budget",
             overrides,
             env,
             file_raw(file.as_ref(), "sampling", "command_budget"),
-            Some("8s"),
+            Some("30s"),
             &file_display,
             &mut provenance,
         )?,
@@ -1387,6 +1708,8 @@ pub fn resolve(
             &mut provenance,
         )?,
     };
+
+    validate_sampling_schedule(&sampling, &freshness)?;
 
     let coverage = CoverageConfig {
         attempt_floor: resolve_floor(
@@ -1639,6 +1962,15 @@ pub fn resolve(
             &file_display,
             &mut provenance,
         )?,
+        scheduled: resolve_bool(
+            "backup.scheduled",
+            overrides,
+            env,
+            file_raw(file.as_ref(), "backup", "scheduled"),
+            Some("true"),
+            &file_display,
+            &mut provenance,
+        )?,
     };
 
     let drill_result = file
@@ -1676,6 +2008,18 @@ pub fn resolve(
         )?,
     };
 
+    let calibration = CalibrationConfig {
+        review_after: resolve_duration(
+            "calibration.review_after",
+            overrides,
+            env,
+            file_raw(file.as_ref(), "calibration", "review_after"),
+            Some("30d"),
+            &file_display,
+            &mut provenance,
+        )?,
+    };
+
     let doctor = DoctorConfig {
         meter_anomaly_horizon: resolve_duration(
             "doctor.meter_anomaly_horizon",
@@ -1683,6 +2027,18 @@ pub fn resolve(
             env,
             file_raw(file.as_ref(), "doctor", "meter_anomaly_horizon"),
             Some("15m"),
+            &file_display,
+            &mut provenance,
+        )?,
+    };
+
+    let export = ExportConfig {
+        clipboard_command: resolve_string(
+            "export.clipboard_command",
+            overrides,
+            env,
+            file_raw(file.as_ref(), "export", "clipboard_command"),
+            Some("wl-copy"),
             &file_display,
             &mut provenance,
         )?,
@@ -1733,28 +2089,48 @@ pub fn resolve(
         provenance.set("valuation.default_rate_book", ConfigSource::File);
     }
 
-    let tracker = match file
+    let trackers: Vec<TrackerConfig> = file
         .as_ref()
-        .and_then(|t| t.get("tracker"))
-        .and_then(toml::Value::as_table)
-    {
-        Some(t) => {
-            let kind = t
-                .get("kind")
-                .and_then(toml::Value::as_str)
-                .ok_or_else(|| missing_key_error("tracker.kind", &file_display))?;
-            let path = t.get("path").and_then(toml::Value::as_str).unwrap_or("");
-            provenance.set("tracker.kind", ConfigSource::File);
-            // Tracked alongside the kind (aub-ukh5): `aub config` prints every
-            // key the resolver knows, and the tracker path is one of them.
-            provenance.set("tracker.path", ConfigSource::File);
-            Some(TrackerConfig {
-                kind: kind.to_string(),
-                path: PathBuf::from(path),
-            })
-        }
-        None => None,
-    };
+        .and_then(|t| t.get("trackers"))
+        .and_then(toml::Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| {
+                    let entry = entry.as_table().ok_or_else(|| {
+                        Error::Usage(format!(
+                            "trackers[{index}]: every entry must be a table with name, kind and path"
+                        ))
+                    })?;
+                    // Shape errors are already refused by `validate_known_keys`;
+                    // this read is the typed projection of what it validated.
+                    let field = |key: &str| -> Result<String, Error> {
+                        entry
+                            .get(key)
+                            .and_then(toml::Value::as_str)
+                            .map(str::to_string)
+                            .ok_or_else(|| {
+                                missing_key_error(
+                                    &format!("trackers[{index}].{key}"),
+                                    &file_display,
+                                )
+                            })
+                    };
+                    Ok(TrackerConfig {
+                        name: field("name")?,
+                        kind: field("kind")?,
+                        path: PathBuf::from(field("path")?),
+                    })
+                })
+                .collect::<Result<Vec<_>, Error>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
+    validate_distinct_tracker_names(&trackers)?;
+    if !trackers.is_empty() {
+        provenance.set("trackers", ConfigSource::File);
+    }
 
     let accounts: Vec<AccountConfig> = file
         .as_ref()
@@ -1936,6 +2312,7 @@ pub fn resolve(
     if repositories.entries().next().is_some() {
         provenance.set("repositories", ConfigSource::File);
     }
+    let layout = layout_from_file(file.as_ref(), &mut provenance)?;
 
     Ok((
         Config {
@@ -1951,16 +2328,19 @@ pub fn resolve(
             accounts,
             transcripts,
             models,
-            tracker,
+            trackers,
             valuation,
             backup,
             drill,
             adapter_semantics,
+            calibration,
             doctor,
+            export,
             anthropic,
             antigravity,
             projects,
             repositories,
+            layout,
         },
         provenance,
     ))
@@ -2015,6 +2395,7 @@ impl Config {
                     push_transcript_provenance_rows(&mut rows, &self.transcripts, source);
                 }
                 "models" => push_model_provenance_rows(&mut rows, &self.models, source),
+                "trackers" => push_tracker_provenance_rows(&mut rows, &self.trackers, source),
                 "projects" => {
                     push_alias_provenance_rows(&mut rows, "projects", &self.projects, source)
                 }
@@ -2126,20 +2507,24 @@ impl Config {
             "backup.keep_weekly" => self.backup.keep_weekly.to_string(),
             "backup.keep_monthly" => self.backup.keep_monthly.to_string(),
             "backup.keep_yearly" => self.backup.keep_yearly.to_string(),
+            "backup.scheduled" => self.backup.scheduled.to_string(),
             "drill.max_age" => format_config_duration(self.drill.max_age),
             "drill.result" => self.drill.result.as_ref()?.display().to_string(),
             "adapter_semantics.max_comparison_age" => {
                 format_config_duration(self.adapter_semantics.max_comparison_age)
             }
+            "calibration.review_after" => format_config_duration(self.calibration.review_after),
             "doctor.meter_anomaly_horizon" => {
                 format_config_duration(self.doctor.meter_anomaly_horizon)
             }
+            "export.clipboard_command" => self.export.clipboard_command.clone(),
             "anthropic.refresh" => self.anthropic.refresh.to_string(),
             "anthropic.statusline" => self.anthropic.statusline.to_string(),
             "antigravity.refresh" => self.antigravity.refresh.to_string(),
-            "tracker.kind" => self.tracker.as_ref()?.kind.clone(),
-            "tracker.path" => self.tracker.as_ref()?.path.display().to_string(),
             "valuation.default_rate_book" => self.valuation.default_rate_book.clone()?,
+            "layout.repositories" => self.layout.repositories.as_ref()?.display().to_string(),
+            "layout.worktrees" => self.layout.worktrees.as_ref()?.display().to_string(),
+            "layout.ignore" => self.layout.ignore.join(", "),
             _ => return None,
         };
         Some(value)
@@ -2228,6 +2613,27 @@ fn render_account_credential(kind: &str, detail: &str) -> String {
     }
 }
 
+/// One tracker's expanded rows (aub-y5q9): name, kind and path, in key order.
+/// All three are required keys, so the group never omits one.
+fn push_tracker_provenance_rows(
+    rows: &mut Vec<ConfigProvenanceRow>,
+    trackers: &[TrackerConfig],
+    source: ConfigSource,
+) {
+    for (index, tracker) in trackers.iter().enumerate() {
+        let base = format!("trackers[{index}]");
+        let mut entry = vec![
+            (format!("{base}.kind"), tracker.kind.clone()),
+            (format!("{base}.name"), tracker.name.clone()),
+            (format!("{base}.path"), tracker.path.display().to_string()),
+        ];
+        entry.sort();
+        for (key, value) in entry {
+            rows.push(ConfigProvenanceRow { key, value, source });
+        }
+    }
+}
+
 /// One transcript source's expanded rows (aub-ukh5): name, root, pattern and
 /// whichever optional fields are set, in key order.
 fn push_transcript_provenance_rows(
@@ -2269,11 +2675,16 @@ fn push_model_provenance_rows(
 ) {
     for (index, rule) in models.rules().iter().enumerate() {
         let base = format!("models[{index}]");
-        for (key, value) in [
+        let mut entry = vec![
             (format!("{base}.model"), rule.model().to_string()),
             (format!("{base}.pattern"), rule.pattern().to_string()),
             (format!("{base}.vendor"), rule.vendor().to_string()),
-        ] {
+        ];
+        if let Some(name) = rule.name() {
+            entry.push((format!("{base}.name"), name.to_string()));
+        }
+        entry.sort();
+        for (key, value) in entry {
             rows.push(ConfigProvenanceRow { key, value, source });
         }
     }
@@ -2401,10 +2812,15 @@ fn model_table_from_file(file: Option<&toml::Table>) -> Result<ModelTable, Error
                 .and_then(toml::Value::as_str)
                 .unwrap_or_default()
         };
-        rules.push(ModelRule::new(
+        let name = entry
+            .get("name")
+            .and_then(toml::Value::as_str)
+            .map(str::to_string);
+        rules.push(ModelRule::new_with_name(
             field("pattern"),
             field("vendor"),
             field("model"),
+            name,
         )?);
     }
     ModelTable::new(rules)
@@ -2425,6 +2841,79 @@ fn alias_table_from_file(file: Option<&toml::Table>, section: &str) -> Result<Al
         entries.insert(path.clone(), name.to_string());
     }
     AliasTable::new(entries)
+}
+
+/// Reads the `[layout]` checkout roots from the file (`aub-p07j`). File-only,
+/// like the other heterogeneous sections: a root is a path and `ignore` is a
+/// list, neither of which one `--set key=value` string expresses.
+///
+/// Both roots are optional; with neither set the resolver is exactly today's
+/// exact-match aliases. A root that is present must be a string holding an
+/// absolute path, and `ignore` must be an array of non-empty repository names;
+/// anything else is a usage error naming `layout.<key>`. An unknown key is
+/// already refused by `validate_known_keys`, so what is decided here is the
+/// shape of the three known keys, which only the assembled values can answer.
+fn layout_from_file(
+    file: Option<&toml::Table>,
+    provenance: &mut Provenance,
+) -> Result<LayoutRoots, Error> {
+    let Some(table) = file
+        .and_then(|t| t.get("layout"))
+        .and_then(toml::Value::as_table)
+    else {
+        return Ok(LayoutRoots::default());
+    };
+    let mut root = |key: &str| -> Result<Option<PathBuf>, Error> {
+        match table.get(key) {
+            None => Ok(None),
+            Some(toml::Value::String(raw)) => {
+                if raw.is_empty() || !raw.starts_with('/') {
+                    return Err(Error::Usage(format!(
+                        "layout.{key}: {raw:?} is not an absolute path; \
+                         set it to the directory the checkouts live under"
+                    )));
+                }
+                provenance.set(&format!("layout.{key}"), ConfigSource::File);
+                Ok(Some(PathBuf::from(raw)))
+            }
+            Some(_) => Err(Error::Usage(format!(
+                "layout.{key} must be a string holding an absolute path"
+            ))),
+        }
+    };
+    let repositories = root("repositories")?;
+    let worktrees = root("worktrees")?;
+    let ignore = match table.get("ignore") {
+        None => Vec::new(),
+        Some(toml::Value::Array(names)) => {
+            let mut ignore = Vec::with_capacity(names.len());
+            for name in names {
+                match name.as_str() {
+                    Some(name) if !name.is_empty() && !name.starts_with('/') => {
+                        ignore.push(name.to_string());
+                    }
+                    _ => {
+                        return Err(Error::Usage(
+                            "layout.ignore must be an array of non-empty repository names"
+                                .to_string(),
+                        ));
+                    }
+                }
+            }
+            provenance.set("layout.ignore", ConfigSource::File);
+            ignore
+        }
+        Some(_) => {
+            return Err(Error::Usage(
+                "layout.ignore must be an array of non-empty repository names".to_string(),
+            ));
+        }
+    };
+    Ok(LayoutRoots {
+        repositories,
+        worktrees,
+        ignore,
+    })
 }
 
 #[cfg(test)]
@@ -2503,6 +2992,22 @@ mod tests {
         );
     }
 
+    /// The command budget default is the 30s the provider adapters build
+    /// their requests under (aub-rqh2). A value-level assert rather than only
+    /// the goldens: a golden catches any change here and distinguishes none.
+    #[test]
+    fn command_budget_defaults_to_the_thirty_seconds_the_adapters_build() {
+        let (config, provenance) = resolve_with(Overrides::new(), plain_env(), None).unwrap();
+        assert_eq!(
+            config.sampling.command_budget,
+            MonotonicDuration::from_seconds(30)
+        );
+        assert_eq!(
+            provenance.get("sampling.command_budget"),
+            Some(ConfigSource::Default)
+        );
+    }
+
     // --- unknown key: checked in both directions -----------------------------------
 
     /// The example table from `aub-28py`, which is also the shape the operator
@@ -2548,6 +3053,58 @@ model = \"glm-5.3\"
                 .map(|(_, source)| source),
             Some(ConfigSource::File)
         );
+    }
+
+    /// `aub config` prints the `name` of each rule with its source, like the
+    /// other keys (`aub-2mrh`). An entry without one prints no name row,
+    /// exactly as today.
+    #[test]
+    fn a_models_name_prints_with_its_source_like_the_other_keys() {
+        let file = "\
+[[models]]
+pattern = \"claude-opus-5\"
+vendor = \"anthropic\"
+model = \"claude-opus-5\"
+name = \"Opus 5\"
+
+[[models]]
+pattern = \"glm-5.3-flash*\"
+vendor = \"ollama\"
+model = \"glm-5.3-flash\"
+";
+        let (config, provenance) = resolve_with(Overrides::new(), plain_env(), Some(file)).unwrap();
+        assert_eq!(config.models.rules()[0].name(), Some("Opus 5"));
+        assert_eq!(config.models.rules()[1].name(), None);
+        let rows = config.provenance_rows(&provenance);
+        let name = rows
+            .iter()
+            .find(|row| row.key == "models[0].name")
+            .expect("the set name prints as its own row");
+        assert_eq!(name.value, "Opus 5");
+        assert_eq!(name.source, ConfigSource::File);
+        assert!(
+            rows.iter().all(|row| row.key != "models[1].name"),
+            "an entry without a name prints no name row"
+        );
+    }
+
+    /// An empty `name` is rejected at load with the offending pattern named
+    /// (`aub-2mrh`); a non-string `name` names the key.
+    #[test]
+    fn a_models_empty_or_non_string_name_is_rejected() {
+        let empty =
+            "[[models]]\npattern = \"glm*\"\nvendor = \"ollama\"\nmodel = \"glm\"\nname = \"\"\n";
+        let message = resolve_with(Overrides::new(), plain_env(), Some(empty))
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("glm*"), "{message}");
+        assert!(message.contains("empty name"), "{message}");
+        let garbage =
+            "[[models]]\npattern = \"glm*\"\nvendor = \"ollama\"\nmodel = \"glm\"\nname = 3\n";
+        let message = resolve_with(Overrides::new(), plain_env(), Some(garbage))
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("models[].name"), "{message}");
     }
 
     /// The negative that separates a real order-preserving read from a keyed
@@ -2638,26 +3195,130 @@ model = \"glm-5.3-flash\"
     // --- missing required key: checked in both directions --------------------------
 
     #[test]
-    fn a_tracker_section_with_no_kind_is_a_missing_key_error_naming_the_file() {
-        let file = "[tracker]\npath = \"~/work/.tracker\"\n";
+    fn a_trackers_entry_with_no_kind_is_a_missing_key_error_naming_the_file_and_index() {
+        let file = "[[trackers]]\nname = \"beads\"\npath = \"~/work/.tracker\"\n";
         let err = resolve_with(Overrides::new(), plain_env(), Some(file)).unwrap_err();
         assert_eq!(err.exit_class(), crate::error::ExitClass::Usage);
         let message = err.to_string();
-        assert!(message.contains("tracker.kind"), "{message}");
+        assert!(message.contains("trackers[0].kind"), "{message}");
         assert!(message.contains("/test/aub.toml"), "{message}");
     }
 
     #[test]
-    fn a_tracker_section_with_a_kind_resolves_successfully() {
-        let file = "[tracker]\nkind = \"local\"\npath = \"~/work/.tracker\"\n";
-        let (config, _) = resolve_with(Overrides::new(), plain_env(), Some(file)).unwrap();
-        assert_eq!(config.tracker.unwrap().kind, "local");
+    fn a_trackers_entry_missing_its_name_names_the_index() {
+        let file = "[[trackers]]\nkind = \"local\"\npath = \"~/work/.tracker\"\n\n[[trackers]]\nname = \"kernl\"\nkind = \"local\"\npath = \"~/work/kernl\"\n";
+        let message = resolve_with(Overrides::new(), plain_env(), Some(file))
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("trackers[0].name"), "{message}");
     }
 
     #[test]
-    fn no_tracker_section_at_all_is_not_a_missing_key_error() {
+    fn a_trackers_entry_missing_its_path_names_the_index() {
+        let file = "[[trackers]]\nname = \"kernl\"\nkind = \"local\"\n\n[[trackers]]\nname = \"beads\"\nkind = \"local\"\npath = \"~/work/.tracker\"\n";
+        let message = resolve_with(Overrides::new(), plain_env(), Some(file))
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("trackers[0].path"), "{message}");
+    }
+
+    #[test]
+    fn a_second_trackers_entry_missing_a_key_names_its_own_index() {
+        let file = "[[trackers]]\nname = \"beads\"\nkind = \"local\"\npath = \"~/work/.tracker\"\n\n[[trackers]]\nname = \"kernl\"\npath = \"~/work/kernl\"\n";
+        let message = resolve_with(Overrides::new(), plain_env(), Some(file))
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("trackers[1].kind"), "{message}");
+    }
+
+    /// The negative that keeps the old spelling from re-entering: a singular
+    /// `[tracker]` table is a config error naming the plural shape, never a
+    /// silent one-entry fallback. No ledger row was ever ingested under the
+    /// old namespace, so there is no compatibility to preserve.
+    #[test]
+    fn a_singular_tracker_table_is_rejected_naming_the_plural() {
+        let file = "[tracker]\nname = \"beads\"\nkind = \"local\"\npath = \"~/work/.tracker\"\n";
+        let message = resolve_with(Overrides::new(), plain_env(), Some(file))
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("[[trackers]]"), "{message}");
+    }
+
+    #[test]
+    fn a_trackers_section_with_two_entries_resolves_in_the_files_order() {
+        let file = "[[trackers]]\nname = \"agent-usage-book\"\nkind = \"local\"\npath = \"~/work/aub\"\n\n[[trackers]]\nname = \"kernl\"\nkind = \"local\"\npath = \"~/work/kernl\"\n";
+        let (config, _) = resolve_with(Overrides::new(), plain_env(), Some(file)).unwrap();
+        assert_eq!(config.trackers.len(), 2);
+        assert_eq!(config.trackers[0].name, "agent-usage-book");
+        assert_eq!(config.trackers[0].kind, "local");
+        assert_eq!(config.trackers[1].name, "kernl");
+        assert_eq!(config.trackers[1].path, PathBuf::from("~/work/kernl"));
+    }
+
+    /// An empty name would key nothing: the ledger refuses a zero-length
+    /// `tracker_source` at insert time, so the config refuses it where the
+    /// mistake is made, naming the index.
+    #[test]
+    fn an_empty_tracker_name_is_refused_naming_the_index() {
+        let file = "[[trackers]]\nname = \"\"\nkind = \"local\"\npath = \"~/work/.tracker\"\n";
+        let message = resolve_with(Overrides::new(), plain_env(), Some(file))
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("trackers[0].name"), "{message}");
+    }
+
+    /// Two entries sharing one name would conflate the two trackers' event
+    /// histories in the ledger, which is exactly the collision per-tracker
+    /// source names exist to prevent. The refusal names both indexes.
+    #[test]
+    fn two_trackers_with_one_name_are_rejected_naming_both_indexes() {
+        let file = "[[trackers]]\nname = \"beads\"\nkind = \"local\"\npath = \"~/work/a\"\n\n[[trackers]]\nname = \"beads\"\nkind = \"local\"\npath = \"~/work/b\"\n";
+        let message = resolve_with(Overrides::new(), plain_env(), Some(file))
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("trackers[0]"), "{message}");
+        assert!(message.contains("trackers[1]"), "{message}");
+        assert!(message.contains("'beads'"), "{message}");
+    }
+
+    /// `aub config` expands the array one row group per entry, every row from
+    /// the file, so a misresolved tracker is visible in the printed rows
+    /// rather than only in a command's behaviour.
+    #[test]
+    fn the_config_rows_expand_one_group_per_tracker() {
+        let file = "[[trackers]]\nname = \"agent-usage-book\"\nkind = \"local\"\npath = \"~/work/aub\"\n\n[[trackers]]\nname = \"kernl\"\nkind = \"local\"\npath = \"~/work/kernl\"\n";
+        let (config, provenance) = resolve_with(Overrides::new(), plain_env(), Some(file)).unwrap();
+        let rows = config.provenance_rows(&provenance);
+        let tracker_rows: Vec<(&str, &str, ConfigSource)> = rows
+            .iter()
+            .filter_map(|row| {
+                if row.key.starts_with("trackers[") {
+                    Some((row.key.as_str(), row.value.as_str(), row.source))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(
+            tracker_rows,
+            vec![
+                ("trackers[0].kind", "local", ConfigSource::File),
+                ("trackers[0].name", "agent-usage-book", ConfigSource::File),
+                ("trackers[0].path", "~/work/aub", ConfigSource::File),
+                ("trackers[1].kind", "local", ConfigSource::File),
+                ("trackers[1].name", "kernl", ConfigSource::File),
+                ("trackers[1].path", "~/work/kernl", ConfigSource::File),
+            ]
+        );
+    }
+
+    /// No `[[trackers]]` at all stays legal: a machine that reads no tracker
+    /// configures none, and `task ingest` is the only command that refuses on
+    /// the empty list.
+    #[test]
+    fn no_trackers_section_at_all_is_not_a_missing_key_error() {
         let (config, _) = resolve_with(Overrides::new(), plain_env(), None).unwrap();
-        assert!(config.tracker.is_none());
+        assert!(config.trackers.is_empty());
     }
 
     // --- the concurrency bound ------------------------------------------------------
@@ -3058,6 +3719,75 @@ provider = "codex"
         assert_eq!(config.coverage.attempt_floor.get(), 0.9);
     }
 
+    /// aub-eun.13: the four schedule keys are rejected in combination, not only
+    /// one at a time. Each case below pairs a refused combination with a
+    /// near-identical accepted one differing only in the forbidden dimension,
+    /// so a validator that refused everything, or nothing, fails here.
+    #[test]
+    fn a_reset_edge_lead_no_longer_than_the_scheduler_tick_is_a_usage_error() {
+        let file = "[sampling]\nscheduler_tick = \"2m\"\nreset_edge_lead = \"2m\"\n";
+        let err = resolve_with(Overrides::new(), plain_env(), Some(file)).unwrap_err();
+        assert_eq!(err.exit_class(), crate::error::ExitClass::Usage);
+        assert!(
+            err.to_string().contains("sampling.reset_edge_lead"),
+            "the message must name the key that is wrong, got {err}"
+        );
+
+        let permitted = "[sampling]\nscheduler_tick = \"2m\"\nreset_edge_lead = \"121s\"\n";
+        let (config, _) = resolve_with(Overrides::new(), plain_env(), Some(permitted))
+            .expect("a lead one second longer than the tick is deliverable");
+        assert_eq!(config.sampling.reset_edge_lead.as_nanos(), 121_000_000_000);
+    }
+
+    #[test]
+    fn an_ordinary_cadence_shorter_than_the_scheduler_tick_is_a_usage_error() {
+        let file = "[sampling]\nscheduler_tick = \"1m\"\ndefault_interval = \"30s\"\n";
+        let err = resolve_with(Overrides::new(), plain_env(), Some(file)).unwrap_err();
+        assert_eq!(err.exit_class(), crate::error::ExitClass::Usage);
+        assert!(
+            err.to_string().contains("sampling.default_interval"),
+            "the message must name the key that is wrong, got {err}"
+        );
+
+        // Equal is deliverable: the scheduler wakes exactly when the cadence
+        // expires. Only shorter than the tick is impossible.
+        let permitted = "[sampling]\nscheduler_tick = \"1m\"\ndefault_interval = \"1m\"\n[freshness]\nmeter = \"3m\"\n";
+        let (config, _) = resolve_with(Overrides::new(), plain_env(), Some(permitted))
+            .expect("a cadence equal to the tick is deliverable");
+        assert_eq!(config.sampling.default_interval.as_nanos(), 60_000_000_000);
+    }
+
+    #[test]
+    fn a_freshness_horizon_inside_one_cadence_plus_one_tick_is_a_usage_error() {
+        // 5m cadence plus the 1m tick is exactly 6m, and the horizon must
+        // strictly exceed it: at 6m a healthy sampler reports stale.
+        let file = "[freshness]\nmeter = \"6m\"\n";
+        let err = resolve_with(Overrides::new(), plain_env(), Some(file)).unwrap_err();
+        assert_eq!(err.exit_class(), crate::error::ExitClass::Usage);
+        assert!(
+            err.to_string().contains("freshness.meter"),
+            "the message must name the key that is wrong, got {err}"
+        );
+
+        let permitted = "[freshness]\nmeter = \"361s\"\n";
+        let (config, _) = resolve_with(Overrides::new(), plain_env(), Some(permitted))
+            .expect("a horizon one second past the sum is reachable");
+        assert_eq!(config.freshness.meter.as_nanos(), 361_000_000_000);
+    }
+
+    #[test]
+    fn the_shipped_schedule_defaults_are_mutually_consistent() {
+        let (config, _) = resolve_with(Overrides::new(), plain_env(), None)
+            .expect("the shipped defaults must pass their own consistency check");
+        assert!(config.sampling.reset_edge_lead > config.sampling.scheduler_tick);
+        assert!(config.sampling.default_interval >= config.sampling.scheduler_tick);
+        assert!(
+            config.freshness.meter.as_nanos()
+                > config.sampling.default_interval.as_nanos()
+                    + config.sampling.scheduler_tick.as_nanos()
+        );
+    }
+
     #[test]
     fn the_attribution_quality_floor_is_absent_by_default_and_set_from_the_file() {
         let (default_config, provenance) =
@@ -3241,6 +3971,105 @@ provider = "codex"
         assert!(err.to_string().contains("doctor.nope"), "{err}");
     }
 
+    /// `calibration.review_after` (`aub-6omr`): the horizon a window
+    /// calibration stays current after it was fitted. Defaults to `30d` with
+    /// default provenance, and resolves from the file with file provenance.
+    #[test]
+    fn calibration_review_after_defaults_to_thirty_days() {
+        let (config, provenance) = resolve_with(Overrides::new(), plain_env(), None).unwrap();
+        assert_eq!(
+            config.calibration.review_after,
+            MonotonicDuration::from_seconds(30 * 86_400)
+        );
+        assert_eq!(
+            provenance.get("calibration.review_after"),
+            Some(ConfigSource::Default)
+        );
+    }
+
+    /// The file value wins over the default, the environment wins over the
+    /// file, and the flag wins over everything below it: the full four-level
+    /// order, checked in both directions like every other duration key.
+    #[test]
+    fn calibration_review_after_resolves_from_file_environment_and_flag() {
+        let file = "[calibration]\nreview_after = \"14d\"\n";
+        let (config, provenance) = resolve_with(Overrides::new(), plain_env(), Some(file)).unwrap();
+        assert_eq!(
+            config.calibration.review_after,
+            MonotonicDuration::from_seconds(14 * 86_400)
+        );
+        assert_eq!(
+            provenance.get("calibration.review_after"),
+            Some(ConfigSource::File)
+        );
+
+        let env = plain_env().set("AUB_CALIBRATION_REVIEW_AFTER", "7d");
+        let (config, provenance) = resolve_with(Overrides::new(), env, Some(file)).unwrap();
+        assert_eq!(
+            config.calibration.review_after,
+            MonotonicDuration::from_seconds(7 * 86_400)
+        );
+        assert_eq!(
+            provenance.get("calibration.review_after"),
+            Some(ConfigSource::Environment)
+        );
+
+        let overrides = Overrides::new().set("calibration.review_after", "1d");
+        let env = plain_env().set("AUB_CALIBRATION_REVIEW_AFTER", "7d");
+        let (config, provenance) = resolve_with(overrides, env, Some(file)).unwrap();
+        assert_eq!(
+            config.calibration.review_after,
+            MonotonicDuration::from_seconds(86_400)
+        );
+        assert_eq!(
+            provenance.get("calibration.review_after"),
+            Some(ConfigSource::Flag)
+        );
+    }
+
+    /// The near-miss spelling stays refused: `calibration.review-after` with
+    /// a hyphen is an unknown key, not a quiet default.
+    #[test]
+    fn calibration_review_after_with_a_hyphen_is_an_unknown_key() {
+        let file = "[calibration]\n\"review-after\" = \"30d\"\n";
+        let err = resolve_with(Overrides::new(), plain_env(), Some(file)).unwrap_err();
+        assert_eq!(err.exit_class(), crate::error::ExitClass::Usage);
+        assert!(
+            err.to_string().contains("calibration.review-after"),
+            "{err}"
+        );
+    }
+
+    /// A duration `backup.review_after` rejects is rejected here with the same
+    /// message shape: both keys parse through the same duration code, so only
+    /// the key name differs.
+    #[test]
+    fn calibration_review_after_rejects_what_backup_review_after_rejects() {
+        let backup_file = "[backup]\nreview_after = \"5w\"\n";
+        let backup_err =
+            resolve_with(Overrides::new(), plain_env(), Some(backup_file)).unwrap_err();
+        assert_eq!(backup_err.exit_class(), crate::error::ExitClass::Usage);
+        assert!(
+            backup_err.to_string().contains("backup.review_after"),
+            "{backup_err}"
+        );
+
+        let file = "[calibration]\nreview_after = \"5w\"\n";
+        let err = resolve_with(Overrides::new(), plain_env(), Some(file)).unwrap_err();
+        assert_eq!(err.exit_class(), crate::error::ExitClass::Usage);
+        let message = err.to_string();
+        assert!(message.contains("calibration.review_after"), "{message}");
+        let backup_suffix = backup_err
+            .to_string()
+            .strip_prefix("backup.review_after: ")
+            .unwrap()
+            .to_string();
+        let suffix = message
+            .strip_prefix("calibration.review_after: ")
+            .expect("the refusal names the key first, like the backup one");
+        assert_eq!(suffix, backup_suffix);
+    }
+
     #[test]
     fn the_can_run_policy_has_the_jsq_decided_defaults() {
         let (config, provenance) = resolve_with(Overrides::new(), plain_env(), None).unwrap();
@@ -3310,6 +4139,46 @@ provider = "codex"
         let file = "[can_run]\nnope = 1\n";
         let err = resolve_with(Overrides::new(), plain_env(), Some(file)).unwrap_err();
         assert!(err.to_string().contains("can_run.nope"), "{err}");
+    }
+
+    /// `backup.scheduled` defaults to true, so a fresh machine's timer
+    /// protects it without setup (aub-7xmr). The planted negative is a
+    /// default of false, which would ship the schedule disabled.
+    #[test]
+    fn backup_scheduled_defaults_to_true() {
+        let (config, provenance) = resolve_with(Overrides::new(), plain_env(), None).unwrap();
+        assert!(config.backup.scheduled);
+        assert_eq!(
+            provenance.get("backup.scheduled"),
+            Some(ConfigSource::Default)
+        );
+    }
+
+    /// An explicit `backup.scheduled = false` resolves and carries file
+    /// provenance, which is what the scheduled run reads to stand down.
+    #[test]
+    fn backup_scheduled_is_set_from_the_file() {
+        let file = "[backup]\nscheduled = false\n";
+        let (config, provenance) = resolve_with(Overrides::new(), plain_env(), Some(file)).unwrap();
+        assert!(!config.backup.scheduled);
+        assert_eq!(provenance.get("backup.scheduled"), Some(ConfigSource::File));
+    }
+
+    /// The near-miss spelling stays refused: `backup.schedule` without the
+    /// trailing `d` is an unknown key, not a quiet default-true.
+    #[test]
+    fn backup_schedule_without_the_d_is_still_an_unknown_key() {
+        let file = "[backup]\nschedule = false\n";
+        let err = resolve_with(Overrides::new(), plain_env(), Some(file)).unwrap_err();
+        assert!(err.to_string().contains("backup.schedule"), "{err}");
+    }
+
+    #[test]
+    fn a_non_boolean_backup_scheduled_is_a_usage_error() {
+        let file = "[backup]\nscheduled = \"yes\"\n";
+        let err = resolve_with(Overrides::new(), plain_env(), Some(file)).unwrap_err();
+        assert_eq!(err.exit_class(), crate::error::ExitClass::Usage);
+        assert!(err.to_string().contains("backup.scheduled"), "{err}");
     }
 
     #[test]
@@ -3543,6 +4412,149 @@ plan_tier = "pro"
         assert!(err.to_string().contains("accounts[].plan_tier"), "{err}");
     }
 
+    // --- aub-p07j: the [layout] checkout roots --------------------------------
+
+    /// The layout roots resolve from the file and reach the provenance rows
+    /// with source `file` (aub-p07j): `aub config` prints the three keys with
+    /// the source that won for each.
+    #[test]
+    fn layout_roots_resolve_from_the_file_and_print_with_their_source() {
+        let file = "[layout]\nrepositories = \"/r\"\nworktrees = \"/r/.worktrees\"\nignore = [\"scratch\"]\n";
+        let (config, provenance) = resolve_with(Overrides::new(), plain_env(), Some(file)).unwrap();
+        assert_eq!(
+            config
+                .layout
+                .repositories
+                .as_ref()
+                .map(|p| p.display().to_string()),
+            Some("/r".to_string())
+        );
+        assert_eq!(
+            config
+                .layout
+                .worktrees
+                .as_ref()
+                .map(|p| p.display().to_string()),
+            Some("/r/.worktrees".to_string())
+        );
+        assert_eq!(config.layout.ignore, vec!["scratch".to_string()]);
+        assert_eq!(
+            provenance.get("layout.repositories"),
+            Some(ConfigSource::File)
+        );
+        assert_eq!(provenance.get("layout.worktrees"), Some(ConfigSource::File));
+        assert_eq!(provenance.get("layout.ignore"), Some(ConfigSource::File));
+        let rows = config.provenance_rows(&provenance);
+        let by_key = |key: &str| {
+            rows.iter()
+                .find(|row| row.key == key)
+                .unwrap_or_else(|| panic!("the set layout key {key:?} prints as its own row"))
+        };
+        assert_eq!(by_key("layout.repositories").value, "/r");
+        assert_eq!(by_key("layout.worktrees").value, "/r/.worktrees");
+        assert_eq!(by_key("layout.ignore").value, "scratch");
+    }
+
+    /// Both roots are optional (aub-p07j): with neither set, behaviour is
+    /// exactly today's exact-match aliases, and no layout row prints for a
+    /// key nobody set.
+    #[test]
+    fn an_absent_layout_section_resolves_to_empty_roots_and_prints_nothing() {
+        let (config, provenance) = resolve_with(Overrides::new(), plain_env(), None).unwrap();
+        assert!(config.layout.is_empty());
+        assert!(provenance.get("layout.repositories").is_none());
+        assert!(provenance.get("layout.worktrees").is_none());
+        assert!(provenance.get("layout.ignore").is_none());
+        assert!(
+            config
+                .provenance_rows(&provenance)
+                .iter()
+                .all(|row| !row.key.starts_with("layout."))
+        );
+    }
+
+    /// One root without the other is legal (aub-p07j): only the set key
+    /// prints.
+    #[test]
+    fn a_single_layout_root_resolves_and_prints_alone() {
+        let file = "[layout]\nrepositories = \"/r\"\n";
+        let (config, provenance) = resolve_with(Overrides::new(), plain_env(), Some(file)).unwrap();
+        assert!(config.layout.worktrees.is_none());
+        assert!(config.layout.ignore.is_empty());
+        assert_eq!(
+            provenance.get("layout.repositories"),
+            Some(ConfigSource::File)
+        );
+        assert!(provenance.get("layout.worktrees").is_none());
+    }
+
+    /// An unknown key under `[layout]` is a named error (aub-p07j), never a
+    /// silently ignored line.
+    #[test]
+    fn an_unknown_key_under_layout_is_a_named_error() {
+        let file = "[layout]\nrepositories = \"/r\"\nroots = \"/r\"\n";
+        let err = resolve_with(Overrides::new(), plain_env(), Some(file)).unwrap_err();
+        assert_eq!(err.exit_class(), crate::error::ExitClass::Usage);
+        assert!(err.to_string().contains("layout.roots"), "{err}");
+    }
+
+    /// The two roots must be absolute paths (aub-p07j): a relative root would
+    /// resolve every working directory against the wrong base.
+    #[test]
+    fn relative_layout_roots_are_named_usage_errors() {
+        for key in ["repositories", "worktrees"] {
+            let file = format!("[layout]\n{key} = \"relative/dir\"\n");
+            let err = resolve_with(Overrides::new(), plain_env(), Some(&file)).unwrap_err();
+            assert_eq!(err.exit_class(), crate::error::ExitClass::Usage);
+            assert!(err.to_string().contains(&format!("layout.{key}")), "{err}");
+
+            let empty = format!("[layout]\n{key} = \"\"\n");
+            let err = resolve_with(Overrides::new(), plain_env(), Some(&empty)).unwrap_err();
+            assert!(err.to_string().contains(&format!("layout.{key}")), "{err}");
+
+            let typed = format!("[layout]\n{key} = 3\n");
+            let err = resolve_with(Overrides::new(), plain_env(), Some(&typed)).unwrap_err();
+            assert!(err.to_string().contains(&format!("layout.{key}")), "{err}");
+        }
+    }
+
+    /// `ignore` must be an array of non-empty repository names (aub-p07j):
+    /// anything else is a usage error naming the key, never a silently
+    /// degenerate filter.
+    #[test]
+    fn a_misshapen_layout_ignore_is_a_named_usage_error() {
+        let scalar = "[layout]\nignore = \"scratch\"\n";
+        let err = resolve_with(Overrides::new(), plain_env(), Some(scalar)).unwrap_err();
+        assert_eq!(err.exit_class(), crate::error::ExitClass::Usage);
+        assert!(err.to_string().contains("layout.ignore"), "{err}");
+
+        let empty = "[layout]\nignore = [\"\"]\n";
+        let err = resolve_with(Overrides::new(), plain_env(), Some(empty)).unwrap_err();
+        assert!(err.to_string().contains("layout.ignore"), "{err}");
+
+        let typed = "[layout]\nignore = [3]\n";
+        let err = resolve_with(Overrides::new(), plain_env(), Some(typed)).unwrap_err();
+        assert!(err.to_string().contains("layout.ignore"), "{err}");
+
+        let absolute = "[layout]\nignore = [\"/scratch\"]\n";
+        let err = resolve_with(Overrides::new(), plain_env(), Some(absolute)).unwrap_err();
+        assert!(err.to_string().contains("layout.ignore"), "{err}");
+    }
+
+    /// The planted negative for the file-override direction (aub-p07j): a
+    /// resolver that silently ignored the file value and always reported
+    /// empty roots would still pass the default-only assertion but not this
+    /// one.
+    #[test]
+    fn multiple_ignored_names_resolve_in_file_order() {
+        let file = "[layout]\nignore = [\"scratch\", \"junk\"]\n";
+        let (config, _) = resolve_with(Overrides::new(), plain_env(), Some(file)).unwrap();
+        assert_eq!(
+            config.layout.ignore,
+            vec!["scratch".to_string(), "junk".to_string()]
+        );
+    }
+
     // --- aub-34ik: boxed fields carry section and index --------------------------
 
     /// The dotted key splits into section, key and index (aub-34ik): scalars
@@ -3695,14 +4707,17 @@ plan_tier = "pro"
 
     #[test]
     fn a_command_line_override_row_carries_the_override_source() {
-        let overrides = Overrides::new().set("freshness.meter", "5m");
+        // 15m rather than a value under the schedule minimum: the override has
+        // to survive `validate_sampling_schedule`, which refuses a horizon
+        // inside one cadence plus one tick (aub-eun.13).
+        let overrides = Overrides::new().set("freshness.meter", "15m");
         let (config, provenance) = resolve_with(overrides, plain_env(), None).unwrap();
         let rows = config.provenance_rows(&provenance);
         let row = rows
             .iter()
             .find(|row| row.key == "freshness.meter")
             .expect("every resolved scalar has a row");
-        assert_eq!(row.value, "5m");
+        assert_eq!(row.value, "15m");
         assert_eq!(row.source, ConfigSource::Flag);
         assert_eq!(row.source.label(), "override");
     }
@@ -3823,6 +4838,9 @@ backup.keep_monthly                   6                                        d
 backup.keep_weekly                    4                                        default
 backup.keep_yearly                    2                                        default
 backup.review_after                   36h                                      file
+backup.scheduled                      true                                     default
+
+calibration.review_after              30d                                      default
 
 can_run.ample_margin_multiple         2                                        default
 can_run.headroom_bound                low                                      default
@@ -3834,6 +4852,8 @@ coverage.measurement_floor            0.95                                     d
 doctor.meter_anomaly_horizon          15m                                      default
 
 drill.max_age                         30d                                      default
+
+export.clipboard_command              wl-copy                                  default
 
 freshness.meter                       12m                                      default
 
@@ -3847,7 +4867,7 @@ reconciliation.residual_window        30d                                      d
 sampling.auth_backoff_cap             6h                                       default
 sampling.auth_backoff_threshold       3                                        default
 sampling.busy_timeout                 10s                                      default
-sampling.command_budget               8s                                       default
+sampling.command_budget               30s                                      default
 sampling.default_interval             5m                                       default
 sampling.max_concurrent_requests      2                                        default
 sampling.request_timeout              5s                                       default

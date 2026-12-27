@@ -142,6 +142,25 @@ pub struct PersistOutcome {
 /// valid rows would discard work to enforce a number.
 pub const WRITER_SLOT_BUDGET_PER_BATCH: MonotonicDuration = MonotonicDuration::from_millis(5_000);
 
+/// Deletes one reparsed file's earlier occurrences, by source file.
+///
+/// Spelled once so the persist path and the query-plan test cannot drift
+/// apart: the test reads this constant and asserts its plan searches through
+/// `idx_usage_occurrence_source_file`. `pub` rather than `pub(crate)` because
+/// the query-plan test lives under `tests/` and an integration binary can
+/// only read public items.
+pub const INGEST_WHOLE_FILE_OCCURRENCE_DELETE_SQL: &str =
+    "DELETE FROM usage_occurrence WHERE source_file = ?1";
+
+/// Deletes canonical events left with no occurrence at all.
+///
+/// Spelled once for the same reason as the whole-file delete above: the test
+/// asserts the correlated subquery searches `usage_occurrence` through
+/// `idx_usage_occurrence_event_id`.
+pub const INGEST_ORPHANED_EVENT_DELETE_SQL: &str = "DELETE FROM usage_event WHERE NOT EXISTS (
+                     SELECT 1 FROM usage_occurrence o WHERE o.event_id = usage_event.id
+                 )";
+
 /// Lands one parse batch in the rebuildable materialization tables.
 ///
 /// The write lock is taken before anything is touched, so a pass that starts
@@ -176,7 +195,7 @@ pub fn persist_ingest_batch(
     for source_file in &pass.whole_file_sources {
         rows_replaced += tx
             .execute(
-                "DELETE FROM usage_occurrence WHERE source_file = ?1",
+                INGEST_WHOLE_FILE_OCCURRENCE_DELETE_SQL,
                 params![source_file],
             )
             .map_err(|e| {
@@ -191,12 +210,7 @@ pub fn persist_ingest_batch(
     // single batch.
     if !pass.whole_file_sources.is_empty() {
         rows_replaced += tx
-            .execute(
-                "DELETE FROM usage_event WHERE NOT EXISTS (
-                     SELECT 1 FROM usage_occurrence o WHERE o.event_id = usage_event.id
-                 )",
-                [],
-            )
+            .execute(INGEST_ORPHANED_EVENT_DELETE_SQL, [])
             .map_err(|e| Error::Store(format!("cannot drop orphaned canonical events: {e}")))?;
     }
 
@@ -207,9 +221,12 @@ pub fn persist_ingest_batch(
     let mut components_written: u64 = 0;
     // How many of `pass.events`, in order, this call actually landed. Bounded
     // by `max_batch_seconds` below (`aub-mh1c`) as well as by the caller's own
-    // count and file bounds, so no single transaction can hold the writer
-    // slot past this budget however slow the per-event cost turns out to be.
-    // A cutoff always leaves at least one event landed, so the caller's retry
+    // count and file bounds, so the per-event loop yields the writer slot
+    // between events: the bound applies between events, never mid-item. The
+    // two deletes above run before the first budget check and are kept short
+    // by the `0023` indexes (`idx_usage_occurrence_source_file`,
+    // `idx_usage_occurrence_event_id`), pinned by the query-plan test. A
+    // cutoff always leaves at least one event landed, so the caller's retry
     // with the remainder is guaranteed to make progress.
     let mut events_processed: usize = 0;
 
@@ -342,8 +359,8 @@ pub fn persist_ingest_batch(
             tx.execute(
                 "INSERT INTO session (
                     source, native_session_id, start, end, project_key, repository_key,
-                    working_directory, run_id
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                    working_directory, parent_native_session_id, run_id
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                 ON CONFLICT (source, native_session_id) DO UPDATE SET
                     start = MIN(start, excluded.start),
                     end = CASE
@@ -351,7 +368,8 @@ pub fn persist_ingest_batch(
                         WHEN excluded.end IS NULL THEN end
                         ELSE MAX(end, excluded.end)
                     END,
-                    working_directory = COALESCE(working_directory, excluded.working_directory)",
+                    working_directory = COALESCE(working_directory, excluded.working_directory),
+                    parent_native_session_id = COALESCE(parent_native_session_id, excluded.parent_native_session_id)",
                 params![
                     session.source.as_str(),
                     session.native_session_id.as_str(),
@@ -360,6 +378,10 @@ pub fn persist_ingest_batch(
                     session.project_key.as_str(),
                     session.repository_key.as_str(),
                     session.working_directory,
+                    session
+                        .parent_native_session_id
+                        .as_ref()
+                        .map(|id| id.as_str()),
                     session.run_id.as_ref().map(|id| id.as_str()),
                 ],
             )
@@ -483,7 +505,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use crate::dedup::{canonical_identity, canonical_payload_digest};
+    use crate::dedup::{HeuristicKey, canonical_identity, canonical_payload_digest};
     use crate::domain::ids::NativeSessionId;
     use crate::domain::time::{FakeClock, MonotonicDuration};
     use crate::evidence::{CoverageCompleteness, EvidenceQuality, Provenance};
@@ -496,7 +518,7 @@ mod tests {
             CacheReadTokens, CacheWriteTokens, InputTokens, KnownTokenVector, OutputTokens,
             UsageVector,
         },
-        transcripts::NormalizedUsageEvent,
+        transcripts::{AgyParser, NormalizedUsageEvent, ParserAdapter},
     };
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -579,13 +601,17 @@ mod tests {
             .iter()
             .map(|event| {
                 let identity = canonical_identity(event);
+                let heuristic_algorithm_version = identity
+                    .heuristic_key
+                    .as_ref()
+                    .map(|_| HeuristicKey::ALGORITHM_VERSION.to_string());
                 PersistEvent {
                     event: event.clone(),
                     namespace: SourceNamespace::new("test"),
                     canonical_event_id: identity.canonical_event_id,
                     native_event_id: identity.native_event_id,
                     heuristic_key: identity.heuristic_key,
-                    heuristic_algorithm_version: None,
+                    heuristic_algorithm_version,
                     canonical_payload_digest: canonical_payload_digest(event),
                     relative_path: Some(event.source_file().to_string()),
                 }
@@ -640,6 +666,62 @@ mod tests {
             |row| row.get::<_, i64>(0),
         )
         .expect("component must be readable") as u64
+    }
+
+    /// The estimated parser's complete metadata survives the canonical store:
+    /// estimator and version in the event classification, parser version on
+    /// both rows, and the explicitly heuristic dedup identity with its own
+    /// algorithm version. The absent uncertainty is represented by the
+    /// estimator's documented no-interval contract, not a fabricated bound.
+    #[test]
+    fn agy_event_round_trips_estimator_and_heuristic_identity_metadata() {
+        let (_scratch, mut conn) = fixture_conn();
+        let source = "brain/session-a/.system_generated/logs/transcript_full.jsonl";
+        let parsed = AgyParser.parse(
+            r#"{"type":"PLANNER_RESPONSE","created_at":"2026-09-20T10:00:00Z","content":"abcdefgh"}"#,
+            &SourceLocation::new(source, 1),
+        );
+        assert!(parsed.quarantined().is_empty());
+        let pass = pass_of(
+            parsed.events().to_vec(),
+            UtcTimestamp::parse_rfc3339("2026-09-20T10:02:00Z").unwrap(),
+        );
+        land(&mut conn, &pass).unwrap();
+
+        let event: (String, String, String) = conn
+            .query_row(
+                "SELECT evidence_kind, source_provenance, parser_version FROM usage_event",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(event.0, "reconstructed:agy-character-count:1");
+        assert!(event.1.contains("model:antigravity"));
+        assert_eq!(event.2, "agy-1");
+
+        let occurrence: (Option<String>, Option<String>, String, Option<String>) = conn
+            .query_row(
+                "SELECT native_event_id, heuristic_key, identity_strength, \
+                        heuristic_algorithm_version FROM usage_occurrence",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(occurrence.0, None);
+        assert!(occurrence.1.is_some());
+        assert_eq!(occurrence.2, "heuristic");
+        assert_eq!(
+            occurrence.3.as_deref(),
+            Some(HeuristicKey::ALGORITHM_VERSION)
+        );
+        assert_eq!(
+            component_count(&conn, &pass.events[0].canonical_event_id, "input"),
+            34_492
+        );
+        assert_eq!(
+            component_count(&conn, &pass.events[0].canonical_event_id, "output"),
+            2
+        );
     }
 
     /// The unit test the bead names: one persisted pass advances the transcript
@@ -871,6 +953,7 @@ mod tests {
             project_key: crate::sessions::ProjectKey::new("p"),
             repository_key: crate::sessions::RepositoryKey::new("r"),
             working_directory: None,
+            parent_native_session_id: None,
             run_id: None,
         };
 
@@ -918,6 +1001,55 @@ mod tests {
             .unwrap();
         assert_eq!(start, 1_000);
         assert_eq!(end, 12_000);
+    }
+
+    /// The Codex subagent parent link keeps the first stored parent
+    /// (`aub-wvrw`): a second ingest naming a different parent never
+    /// overwrites the one the transcript stated first, through the same
+    /// `COALESCE` upsert that keeps the first working directory.
+    #[test]
+    fn subagent_parent_upsert_keeps_the_first_stored_parent() {
+        let (_scratch, mut conn) = fixture_conn();
+        let now = UtcTimestamp::from_unix_nanos(1_000_000);
+
+        let session_with_parent = |parent: Option<&str>| NewSession {
+            source: SourceNamespace::new("codex"),
+            native_session_id: NativeSessionId::new("child-1"),
+            start: UtcTimestamp::from_unix_nanos(1_000),
+            end: None,
+            project_key: crate::sessions::ProjectKey::new("p"),
+            repository_key: crate::sessions::RepositoryKey::new("r"),
+            working_directory: None,
+            parent_native_session_id: parent.map(NativeSessionId::new),
+            run_id: None,
+        };
+
+        let mut first = pass_of(
+            vec![strong_event("m1", "corpus/a.jsonl", 5_000, 10, 5)],
+            now,
+        );
+        first.sessions = vec![session_with_parent(Some("parent-1"))];
+        land(&mut conn, &first).unwrap();
+
+        let mut second = pass_of(
+            vec![strong_event("m2", "corpus/a.jsonl", 6_000, 10, 5)],
+            now,
+        );
+        second.sessions = vec![session_with_parent(Some("parent-2"))];
+        land(&mut conn, &second).unwrap();
+
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT parent_native_session_id FROM session WHERE native_session_id = 'child-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            stored.as_deref(),
+            Some("parent-1"),
+            "a second ingest with a different parent keeps the first"
+        );
     }
 
     /// A pass quarantines what its parsers emitted, and a replayed quarantine

@@ -150,9 +150,15 @@ fn credits_are_absent_unless_requested() {
         !text.contains("credits"),
         "unrequested credits leaked: {text}"
     );
-    assert!(text.contains(
-        "day=2026-08-25  input 100000 tokens · output 20000 tokens · cache read 50000 tokens · cache write 10000 tokens (complete)"
-    ));
+    assert_eq!(
+        spend_row_cells(&text, "2026-08-25"),
+        ["2026-08-25", "100.0k", "20.0k", "50.0k", "10.0k"],
+        "the token row must carry all four kinds and no credits cell: {text}"
+    );
+    assert!(
+        !text.contains('\u{25d0}'),
+        "a complete group carries no partial marker: {text}"
+    );
 
     let json = spend_json(&report, RunId::from_string("run-no-credits".to_string()));
     assert!(
@@ -190,13 +196,12 @@ fn every_modeled_token_kind_contributes_its_exact_term() {
     let report = report_with(Some(derivation), Some(COMPLETE_MODEL));
 
     let text = render_spend_report(&report);
-    assert!(text.contains(&format!(
-        "converted to credits under cost model {COMPLETE_MODEL}"
-    )));
+    assert!(text.contains(&format!("credits {COMPLETE_MODEL}")));
     assert!(text.contains("0.65 credits (complete)"), "{text}");
-    assert!(
-        text.contains("input 100000 tokens"),
-        "tokens must survive: {text}"
+    assert_eq!(
+        spend_row_cells(&text, "2026-08-25"),
+        ["2026-08-25", "100.0k", "20.0k", "50.0k", "10.0k", "0.65"],
+        "tokens must survive next to the credits: {text}"
     );
 
     let json = spend_json(&report, RunId::from_string("run-credits".to_string()));
@@ -238,9 +243,17 @@ fn a_missing_term_blocks_the_total_and_names_the_kind() {
 
     let text = render_spend_report(&report);
     assert!(text.contains("credits unavailable:"), "{text}");
-    assert!(
-        text.contains("cache write 10000 tokens"),
-        "tokens must survive: {text}"
+    assert_eq!(
+        spend_row_cells(&text, "2026-08-25"),
+        [
+            "2026-08-25",
+            "100.0k",
+            "20.0k",
+            "50.0k",
+            "10.0k",
+            "\u{2014}"
+        ],
+        "tokens, cache write included, must survive the refusal: {text}"
     );
     assert!(
         !text.contains("0.00 credits"),
@@ -361,4 +374,20 @@ fn human_and_json_agree_on_amount_qualification_and_model_identity() {
     }
     assert!(text.contains("credits"));
     assert!(json.contains("\"unit\":\"credits\""));
+}
+
+/// The whitespace-separated cells of the boxed spend table row whose first cell is
+/// `label`. Matching whole cells rather than substrings keeps a count from passing
+/// because an unrelated number happens to contain it.
+fn spend_row_cells(text: &str, label: &str) -> Vec<String> {
+    text.lines()
+        .map(|line| line.trim_matches(|c: char| c == '\u{2502}' || c == ' '))
+        .map(|inner| {
+            inner
+                .split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .find(|cells| cells.first().map(String::as_str) == Some(label))
+        .unwrap_or_else(|| panic!("no spend row labelled {label}: {text}"))
 }

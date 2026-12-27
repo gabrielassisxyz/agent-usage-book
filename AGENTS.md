@@ -7,6 +7,8 @@
 > resuming. Compaction drops the behavioural contract silently, and an agent that lost it
 > keeps working as if it still had it.
 
+Repository lessons from past work live in `docs/lessons.md`; read it before starting a task.
+
 ---
 
 ## RULE 0: A DIRECT INSTRUCTION OVERRIDES THIS FILE
@@ -22,16 +24,31 @@ session. Say exactly what would be removed, and wait for the answer. Under one s
 tree a deletion also destroys work belonging to a pane that is still running, and none of
 it is recoverable.
 
-## RULE 2: NO WORKTREES, ONE SHARED TREE
+## RULE 2: THE DELIVERY MODE COMES FROM THE BRIEF
 
-No pane creates a worktree. No pane creates a branch of its own. Every agent works in the
-same checkout, on the same branch, and coordinates through the three protections below
-rather than through filesystem isolation. The reasoning, and what replaces the isolation,
-is in *Coordination under one shared tree*.
+How work reaches `main` is decided by the brief of the task, never by this file alone. Two
+modes exist, and an agent is in exactly one of them:
 
-`bin/worktree` is tracked here anyway, because the repo harness installs one copy of it in
-every repository it manages. It is not for panes. Nothing in this file ever calls it, and a
-pane that reaches for it because it is sitting there has broken this rule.
+- **Default mode: worktree, own branch, pull request.** With no brief, or a brief that says
+  nothing about delivery, create a worktree with `bin/worktree new <type>/<kebab-desc>`,
+  commit on that branch, push it, open a pull request, and let CI be the gate; the pull
+  request merges when green and the worktree is removed afterwards. This is the mode an
+  orchestrator that lands one task at a time uses, and the mode a session with nobody else
+  in the tree uses.
+- **Shared-tree mode: one checkout, `main`, no branch of your own.** Selected only by a swarm
+  brief that says so. Every agent then works in the same checkout, on the same branch, and
+  coordinates through the three protections in *Coordination under one shared tree* rather
+  than through filesystem isolation. Every sentence in this file that speaks of panes, of
+  the shared index, of reservations or of pushing to `main` after each commit belongs to
+  this mode and is silent in the other.
+
+The two modes exist because the swarm and the single-lane paths were measured to need
+different isolation: branch-per-agent is merge hell for eight panes editing one crate at
+once, and a shared tree is a trap for one agent that nobody else is coordinating with. The
+brief is where that choice is already made, so the contract follows it instead of fixing one.
+
+`bin/worktree` is the tool of the default mode. In shared-tree mode nothing in this file
+calls it, and a pane that reaches for it because it is sitting there has broken this rule.
 
 ## Irreversible Git and Filesystem Actions - DO NOT EVER BREAK GLASS
 
@@ -46,13 +63,15 @@ Before assuming a commit was lost, check rather than repair:
 
 ## Git Branch: ONLY `main`, NEVER `master`
 
-`main` is the default branch and the only branch this repository has. Panes commit to it
-and push, with no branch of their own and no pull request in the path. This is the method's
-own position, adopted whole: branch-per-agent is merge hell, and a logical conflict between
+`main` is the default branch and the only long-lived branch this repository has; `master`
+is never created. In the default mode a task branch exists from its worktree until its
+pull request merges, and nothing else lives beside `main`. In shared-tree mode panes commit
+to `main` and push, with no branch of their own: that is the method's own position for a
+swarm, adopted whole, because branch-per-agent is merge hell, and a logical conflict between
 two beads surfaces faster when both land on one branch than when they sit in two.
 
-CI runs on every push to `main`, so the gate sits between a commit and the branch anyone
-else reads either way.
+CI runs on every push to `main` and on every pull request, so the gate sits between a
+commit and the branch anyone else reads in both modes.
 
 **An earlier version of this section described a shared feature branch reaching `main` as
 one reviewable pull request after the hardening gate.** That branch was never created. Every
@@ -90,11 +109,21 @@ cargo fmt --check
 bin/slop-guard
 ```
 
+The no `cargo test` / clippy-is-not-yours rule in this section applies in shared-tree
+mode only. A lane in the default mode (own worktree, own branch, pull request) runs the
+subset above plus a wider list before its last commit: `cargo clippy --all-targets -- -D warnings`,
+targeted `cargo test --lib <module>` / `cargo test --test <name>` for the modules it
+touched, and every affected e2e case under `tests/e2e/cases/` run alone by copying the
+case file into an empty directory and running `AUB_BIN=<release build> tests/e2e/run.sh --cases-dir <dir> --state-dir <tmp> --runs-dir <tmp>`.
+Find affected cases with `command grep -rl '<changed file name, key or command>' tests/e2e/cases/`.
+The full `bin/ci` stays the review's in both modes.
+
 `bin/ci` is the full gate: toolchain identity, format (`cargo fmt`), lint (`cargo clippy`),
 test, dependency audit, boundary rules and their selftest, prose guard (`bin/slop-guard`), e2e,
-quantity inventory, commit protocol, pane work cycle, batch-verify close, and gate
-coverage. It is the exact thing CI runs, so green locally means green in CI, which is
-true only because the first check refuses to let the rest run under a different compiler.
+quantity inventory, commit protocol, pane work cycle, batch-verify close, gate coverage,
+and file size ratchet. It is the exact thing CI runs, so green locally means green in CI,
+which is true only because the first check refuses to let the rest run under a different
+compiler.
 
 **The pane runs a named subset, and the subset is chosen by measurement rather than by
 category.** Those three commands are what a pane runs before moving a bead to
@@ -127,6 +156,24 @@ isolation `bin/ci` sets up.** A binary out of `target/` can be another pane's bu
 **Beyond that subset, no pane builds, and it is enforced.** See *Swarm operations*: the
 orchestrator kills per-agent test and full-build processes every tick, because N agents
 building the same crate is the bottleneck the wave model exists to remove.
+
+## File Size: a Ratchet at 2,500 Code Lines
+
+**No `.rs` file under `src/` may exceed 2,500 non-test code lines**, and
+`bin/checks/86-file-size-ratchet` enforces it.
+
+- **It counts code lines, not comment lines.** A line counts unless it is blank or its first
+  non-whitespace is `//`. A dense WHY-comment is the opposite of the problem this rule
+  exists to catch, so it must not push a file toward a split.
+- **It counts non-test lines only.** The count stops at the file's first column-zero
+  `#[cfg(test)]`; a file without one is counted whole. Any whole-file measure is satisfied by
+  moving a test module to a sibling file, which changes nothing a reader experiences, and
+  five of the crate's eight largest files would have complied that way.
+- **It is a ratchet, not a flat limit.** A file at or under the threshold may not cross it, and
+  a file already above it may not grow past the ceiling recorded in the check. Those ceilings
+  move down, never up: the answer to a ceiling in the way is a split, not a larger number. A
+  flat limit would have shipped with three exemptions and never fired, because no file in this
+  crate was created near 2,500 lines and they all grew there.
 
 ## Testing
 
@@ -295,7 +342,12 @@ panes at once is the bottleneck the whole model exists to remove.
    bin/slop-guard
    ```
 
-   No `cargo test`, no full build, no waiting on proof. Costs and the reason the subset is
+   No `cargo test`, no full build, no waiting on proof in shared-tree mode. A lane in the
+   default mode runs the wider default-mode list from *Compiler Checks* instead: `cargo clippy --all-targets -- -D warnings`,
+   targeted `cargo test --lib <module>` / `cargo test --test <name>`, and affected e2e
+   cases run alone (copy the case file into an empty directory, then `AUB_BIN=<release build> tests/e2e/run.sh --cases-dir <dir> --state-dir <tmp> --runs-dir <tmp>`,
+   found with `command grep -rl '<changed file name, key or command>' tests/e2e/cases/`).
+   Costs and the reason the subset is
    these three are in *Compiler Checks*.
 
    **One class of gate failure is invisible to you, and it is lint.** `cargo clippy` is not
@@ -303,7 +355,7 @@ panes at once is the bottleneck the whole model exists to remove.
    model exists to remove. So following this work-cycle to the letter will not surface a
    clippy failure before `batch_pending`, and you are not held responsible for one. The
    orchestrator catches and repairs lint in Phase 2, and no rework note ever returns a bead
-   for it.
+   for it. That lint hole applies in shared-tree mode only; a default-mode lane runs `cargo clippy --all-targets -- -D warnings` itself (see *Compiler Checks*).
 5. Commit, naming the bead id and the touched scope. The form to use, and the test to run
    before committing a shared file, are in *Committing into a shared index*.
 
@@ -457,8 +509,10 @@ Agents want to build, to prove their work. The model is enforced, not requested.
 
 ## Coordination Under One Shared Tree
 
-Under one shared tree two panes editing one file clobber each other and nothing reports
-it, so the three protections below are conditions of implementing at all. **A pane that
+This section applies in shared-tree mode only (Rule 2); in the default mode the branch is
+the isolation, and none of it is required. Under one shared tree two panes editing one file
+clobber each other and nothing reports it, so the three protections below are conditions of
+implementing at all. **A pane that
 cannot verify all three does not edit: it names the one that is down and stops.**
 
 | protection | what it covers | how a pane gets it |
@@ -544,9 +598,10 @@ holding everything, and do not wait on the file.
 | `src/lib.rs` | the crate root, one `pub mod` line per module |
 | `src/config/mod.rs`, `src/domain/mod.rs`, `src/presentation/mod.rs`, `src/store/mod.rs` | the module declaration surface, one `pub mod` line per submodule |
 | `src/error.rs`, `src/problem_code.rs` | registries, one variant per failure a bead introduces |
+| `src/doctor/mod.rs` | the check registry: one `CheckName` variant, one `EXPECTED` entry and one `as_str` arm per bead that adds a check, plus the array's own length. Found by `aub-k98b`, which added the twenty-sixth |
 | `src/cli.rs` | the command enumeration and `Command::ALL` |
 | `Cargo.toml` | one dependency line per bead that needs one |
-| `src/store/migrations/mod.rs` | the migration registry, one `pub mod` line and one `registry()` entry per schema bead. Take the version number as the highest one present plus one, under reservation of this file: `validate_registry()` refuses a gap or a duplicate, and the pane check subset never runs it, so a collision surfaces only at batch-verify |
+| `src/store/migrations/mod.rs` | the migration registry, one `pub mod` line and one `registry()` entry per schema bead. Take the version number as the highest one present plus one, under reservation of this file: `validate_registry()` refuses a gap or a duplicate, and the pane check subset never runs it, so a collision surfaces only at batch-verify. A shipped migration is changed only by a new migration; updating `SHIPPED.sha256` for an existing file is a deliberate act whose reason goes in the commit message; a new migration adds its own line |
 | `bin/checks/boundary-rules/` | one numbered executable per rule. The number is fixed in the bead's own text when the bead is written, as the next number after the highest that any bead, open or closed, already fixes; the tracker is the registry and the directory is its projection. "Highest present plus one" at implementation time is not a rule here: it collides with a bead that fixed its number earlier, and there is no single file to reserve that would serialize the two. A rule bead whose text fixes no number is not ready |
 | `bin/checks/boundary-rules/lib/module-files.sh` | the shared module-resolution helper sourced by every boundary rule that inspects module source files |
 | `docs/forbidden-patterns.txt` | the single source the four identity scans read (`tests/fixture_corpus_audit.rs`, `src/transcripts/native.rs`, `bin/checks/82-identity-privacy-scan`, `tests/identity_privacy_scan.rs`), so a bead that needs the list at runtime must never ship it contiguous in the binary: the scan reads the release binary with `strings` and treats any pattern it finds there as a leak. Reuse one of the two devices already in the tree, the reversed key prefix in `src/meter/evidence.rs` or the compile-time reversed list in `src/domain/failure.rs`, and run `bin/checks/82-identity-privacy-scan` after your last commit, since it archives `HEAD` |
@@ -599,6 +654,10 @@ are not set up. Verify, do not assume.
    that does not refuse is not installed.
 
 ### Picking up work
+
+These steps are the shared-tree mode's. In the default mode the equivalent of step 1 is
+`bin/worktree new <type>/<kebab-desc>` from a fresh `origin/main`, and steps 2 to 4 do not
+apply.
 
 1. Confirm the working tree and the branch. Do not create or switch to another.
 2. Register with Agent Mail and use the name it assigns as the actor everywhere below.
@@ -783,14 +842,26 @@ A session is not finished until the work is visible to everyone else.
 
 1. File the remaining work as beads rather than as prose in a message.
 2. Release every reservation you still hold.
-3. Run the gate your phase allows. **During a wave that is `cargo check` and nothing more**,
-   because the orchestrator kills per-agent builds every tick and a `bin/ci` started here
-   dies mid-run; proof is the batch-verify pass's job, and a bead reaching `batch_pending`
-   is what asks for it. `bin/ci` is the right closing gate only outside a wave, when no
-   orchestrator is reaping and the tree is yours.
-4. Commit with the path-scoped form from *Committing into a shared index*, then push.
+3. Run the gate your phase allows. In the default mode that is the pane-local subset
+   before every commit (`cargo check -p agent-usage-book`, `cargo fmt --check`,
+   `bin/slop-guard`) plus the wider default-mode list from *Compiler Checks* before the
+   last commit (`cargo clippy --all-targets -- -D warnings`, targeted `cargo test --lib <module>` /
+   `cargo test --test <name>`, and affected e2e cases run alone by copying the case file
+   into an empty directory and running `AUB_BIN=<release build> tests/e2e/run.sh --cases-dir <dir> --state-dir <tmp> --runs-dir <tmp>`,
+   found with `command grep -rl '<changed file name, key or command>' tests/e2e/cases/`) and CI
+   on the pull request as the full gate; run `bin/ci` yourself
+   only when the brief asks for it. The no `cargo test` / clippy-is-not-yours rule applies
+   in shared-tree mode only. In shared-tree mode, **during a wave that is `cargo
+   check` and nothing more**, because the orchestrator kills per-agent builds every tick
+   and a `bin/ci` started here dies mid-run; proof is the batch-verify pass's job, and a
+   bead reaching `batch_pending` is what asks for it. `bin/ci` is the right closing gate
+   only outside a wave, when no orchestrator is reaping and the tree is yours.
+4. Commit, then push. In the default mode: commit on your branch, push it, open the pull
+   request with the bead id in its title, and stop; the merge happens when CI is green,
+   and the worktree is removed after it. In shared-tree mode: commit with the path-scoped
+   form from *Committing into a shared index*, then push to `main`.
 
-   **If the push is rejected because the branch moved, merge. Never rebase.**
+   **If a push to `main` is rejected because the branch moved, merge. Never rebase.**
 
    ```bash
    git fetch origin && git merge origin/main

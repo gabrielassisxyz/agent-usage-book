@@ -27,8 +27,8 @@ use crate::presentation::render::{
 use crate::problem_code::ProblemCode;
 use crate::report::{
     ActiveActivityState, CanRunOutcome, CanRunReport, CoverageReport, LedgerGeneration,
-    LivenessGap, NowReport, ProvenanceGraph, ReportMetadata, SpendReport, StatusReport,
-    TaskIdentityRow, TaskIngestReport, TaskOverheadReport, TaskReport,
+    LivenessGap, ProvenanceGraph, ReportMetadata, SpendReport, StatusReport, TaskIdentityRow,
+    TaskIngestReport, TaskIngestTrackerOutcome, TaskOverheadReport, TaskReport,
 };
 use crate::transcripts::TranscriptDriftReport;
 
@@ -332,12 +332,9 @@ pub fn validate_envelope_strict(json_str: &str) -> Result<ParsedEnvelope, JsonCo
     Ok(parsed)
 }
 
-/// Validates the `accounts` array shared by the `status` and `now` contracts:
-/// every entry names an account and carries exactly one freshness variant, and
-/// each variant carries the fields that variant's renderer emits. `status` and
-/// `now` map the same [`crate::report::MeterAccount`] into JSON through the same
-/// `status_account_json`, so they validate through this one function rather than
-/// through two copies that could drift apart.
+/// Validates the `accounts` array in the status contract: every entry names an
+/// account and carries exactly one freshness variant, and each variant carries
+/// the fields that the status renderer emits.
 fn validate_freshness_accounts(
     obj: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), JsonContractError> {
@@ -394,7 +391,7 @@ pub fn validate_status_report_json(json_str: &str) -> Result<ParsedEnvelope, Jso
             field: "root",
             message: "expected object".to_string(),
         })?;
-    const KNOWN_STATUS_KEYS: [&str; 9] = [
+    const KNOWN_STATUS_KEYS: [&str; 10] = [
         "schema",
         "command",
         "run",
@@ -403,6 +400,7 @@ pub fn validate_status_report_json(json_str: &str) -> Result<ParsedEnvelope, Jso
         "ledger_generation",
         "accounts",
         "projection",
+        "activity",
         "explain",
     ];
     for key in obj.keys() {
@@ -449,9 +447,106 @@ pub fn validate_status_report_json(json_str: &str) -> Result<ParsedEnvelope, Jso
                 })?;
         validate_explain_object(explain_obj)?;
     }
+    if let Some(activity_val) = obj.get("activity") {
+        validate_activity_object(activity_val)?;
+    }
     validate_freshness_accounts(obj)?;
     validate_status_windows(obj)?;
     Ok(parsed)
+}
+
+/// Validates the optional activity object carried when status evaluates a
+/// named session. It is absent from an ordinary status read.
+fn validate_activity_object(value: &serde_json::Value) -> Result<(), JsonContractError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| JsonContractError::InvalidFormat {
+            field: "activity",
+            message: "expected object".to_string(),
+        })?;
+    let state = object
+        .get("state")
+        .and_then(serde_json::Value::as_str)
+        .ok_or(JsonContractError::MissingField("activity.state"))?;
+    let allowed = match state {
+        "no_evidence" => &["state"][..],
+        "explicit_marker_evidence" => &["state", "account", "marker", "heartbeat"][..],
+        "conflicting_evidence" => &["state", "accounts"][..],
+        "inactive" => &[
+            "state",
+            "account",
+            "marker",
+            "liveness",
+            "last_heartbeat_at",
+            "heartbeat",
+        ][..],
+        other => {
+            return Err(JsonContractError::InvalidFormat {
+                field: "activity.state",
+                message: format!("unknown activity state '{other}'"),
+            });
+        }
+    };
+    for key in object.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(JsonContractError::UnexpectedField(format!(
+                "activity.{key}"
+            )));
+        }
+    }
+    match state {
+        "no_evidence" => {}
+        "explicit_marker_evidence" => {
+            for field in ["account", "marker", "heartbeat"] {
+                if !object.contains_key(field) {
+                    return Err(JsonContractError::MissingField("activity detail"));
+                }
+            }
+        }
+        "conflicting_evidence" => {
+            if !object
+                .get("accounts")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|accounts| accounts.iter().all(serde_json::Value::is_string))
+            {
+                return Err(JsonContractError::InvalidFormat {
+                    field: "activity.accounts",
+                    message: "expected an array of strings".to_string(),
+                });
+            }
+        }
+        "inactive" => {
+            for field in ["account", "marker", "liveness"] {
+                if !object.contains_key(field) {
+                    return Err(JsonContractError::MissingField("activity detail"));
+                }
+            }
+            match object.get("liveness").and_then(serde_json::Value::as_str) {
+                Some("never_observed") => {}
+                Some("aged") => {
+                    if !object.contains_key("last_heartbeat_at")
+                        || !object.contains_key("heartbeat")
+                    {
+                        return Err(JsonContractError::MissingField("activity heartbeat"));
+                    }
+                }
+                Some(other) => {
+                    return Err(JsonContractError::InvalidFormat {
+                        field: "activity.liveness",
+                        message: format!("unknown liveness state '{other}'"),
+                    });
+                }
+                None => {
+                    return Err(JsonContractError::InvalidFormat {
+                        field: "activity.liveness",
+                        message: "expected a string".to_string(),
+                    });
+                }
+            }
+        }
+        _ => unreachable!("activity state was validated above"),
+    }
+    Ok(())
 }
 
 /// Every `accounts[].windows[]` entry (schema v3) carries the full set of
@@ -492,51 +587,6 @@ fn validate_status_windows(
         }
     }
     Ok(())
-}
-
-/// Validates that a now report JSON string strictly conforms to the current schema version.
-pub fn validate_now_report_json(json_str: &str) -> Result<ParsedEnvelope, JsonContractError> {
-    let (parsed, value) = JsonEnvelope::parse(json_str)?;
-    if parsed.command != "now" {
-        return Err(JsonContractError::InvalidFormat {
-            field: "command",
-            message: format!("expected 'now', got '{}'", parsed.command),
-        });
-    }
-    let obj = value
-        .as_object()
-        .ok_or_else(|| JsonContractError::InvalidFormat {
-            field: "root",
-            message: "expected object".to_string(),
-        })?;
-    const KNOWN_NOW_KEYS: [&str; 9] = [
-        "schema",
-        "command",
-        "run",
-        "generated_at",
-        "knowledge_at",
-        "ledger_generation",
-        "accounts",
-        "activity",
-        "explain",
-    ];
-    for key in obj.keys() {
-        if !KNOWN_NOW_KEYS.contains(&key.as_str()) {
-            return Err(JsonContractError::UnexpectedField(key.clone()));
-        }
-    }
-    if let Some(explain_val) = obj.get("explain") {
-        let explain_obj =
-            explain_val
-                .as_object()
-                .ok_or_else(|| JsonContractError::InvalidFormat {
-                    field: "explain",
-                    message: "expected explain object".to_string(),
-                })?;
-        validate_explain_object(explain_obj)?;
-    }
-    validate_freshness_accounts(obj)?;
-    Ok(parsed)
 }
 
 /// Validates that a spend report JSON string strictly conforms to the current schema version.
@@ -669,7 +719,7 @@ pub fn status_json_with_explain(report: &StatusReport, run: RunId, explain: Expl
     let accounts = report
         .accounts
         .iter()
-        .map(status_account_json)
+        .map(|account| status_account_json(account, report.metadata.generated_at))
         .collect::<Vec<_>>()
         .join(",");
     let mut body = format!("\"accounts\":[{accounts}]");
@@ -682,6 +732,9 @@ pub fn status_json_with_explain(report: &StatusReport, run: RunId, explain: Expl
             json_string(reason),
         ));
     }
+    if let Some(activity) = &report.activity {
+        body.push_str(&format!(",\"activity\":{}", active_activity_json(activity)));
+    }
     if explain != ExplainMode::Off {
         body.push_str(&format!(
             ",\"explain\":{}",
@@ -691,36 +744,7 @@ pub fn status_json_with_explain(report: &StatusReport, run: RunId, explain: Expl
     JsonEnvelope::new("status", run, report.metadata.clone()).to_json_with(&body)
 }
 
-/// The now report under the envelope: one object per account with its freshness.
-pub fn now_json(report: &NowReport, run: RunId) -> String {
-    now_json_with_explain(report, run, ExplainMode::Off)
-}
-
-/// The now report under the envelope, optionally including explain provenance.
-pub fn now_json_with_explain(report: &NowReport, run: RunId, explain: ExplainMode) -> String {
-    let accounts = report
-        .accounts
-        .iter()
-        .map(status_account_json)
-        .collect::<Vec<_>>()
-        .join(",");
-    let mut body = format!(
-        "\"accounts\":[{accounts}],\"activity\":{}",
-        active_activity_json(&report.activity)
-    );
-    if explain != ExplainMode::Off {
-        body.push_str(&format!(
-            ",\"explain\":{}",
-            explain_json(&report.provenance, explain)
-        ));
-    }
-    JsonEnvelope::new("now", run, report.metadata.clone()).to_json_with(&body)
-}
-
-/// The composed activity state (`aub-mgv.5`), always present: absence of a key
-/// would leave a consumer unable to tell "evaluated, no evidence" from "this
-/// build predates the field," exactly the ambiguity a versioned schema exists to
-/// remove.
+/// The composed activity state (`aub-mgv.5`) for a named session.
 fn active_activity_json(activity: &ActiveActivityState) -> String {
     match activity {
         ActiveActivityState::NoEvidence => {
@@ -883,7 +907,7 @@ pub fn spend_json_with_explain(report: &SpendReport, run: RunId, explain: Explai
     if explain != ExplainMode::Off {
         // explain_json always yields a `{...}` object; splice the spend-only
         // account_groups array in before its closing brace rather than
-        // widening the signature shared by status, now, coverage and export.
+        // widening the signature shared by status, coverage and export.
         let mut explain_body = explain_json(&report.provenance, explain);
         if !report.account_explain.is_empty() {
             explain_body.pop();
@@ -899,7 +923,8 @@ pub fn spend_json_with_explain(report: &SpendReport, run: RunId, explain: Explai
 
 /// The marker evidence behind every account group, mirroring the human
 /// `account explain:` block so a contract test can assert the two carry
-/// identical references and evidence classes (aub-mgv.4).
+/// identical references and evidence classes (aub-mgv.4). An inherited
+/// attribution carries the ancestor sessions it came from (`aub-wvrw`).
 fn account_groups_json(groups: &[crate::report::AccountGroupExplain]) -> String {
     groups
         .iter()
@@ -917,8 +942,14 @@ fn account_groups_json(groups: &[crate::report::AccountGroupExplain]) -> String 
                 })
                 .collect::<Vec<_>>()
                 .join(",");
+            let inherited = group
+                .inherited_from
+                .iter()
+                .map(|session| json_string(session))
+                .collect::<Vec<_>>()
+                .join(",");
             format!(
-                "{{\"key\":{},\"evidence_class\":{},\"markers\":[{markers}]}}",
+                "{{\"key\":{},\"evidence_class\":{},\"markers\":[{markers}],\"inherited_from\":[{inherited}]}}",
                 json_string(group.key.as_str()),
                 json_string(group.evidence_class.as_str()),
             )
@@ -1104,9 +1135,35 @@ fn window_equivalent_json(result: &crate::report::WindowEquivalentDerivation) ->
         crate::report::WindowEquivalentDerivation::Available(value) => {
             let interval_json = interval_json(&value.interval);
             let interval = strip_braces(&interval_json);
+            // The two bases render different fields deliberately: a consumer
+            // that reads `calibration_id` gets nothing from an estimate, and a
+            // consumer that reads `basis.rate_card_ids` gets nothing from a
+            // calibration, so neither can be mistaken for the other by a
+            // reader that forgot to check `evidence_quality` (`aub-8vpc`).
+            let basis = match &value.basis {
+                crate::report::WindowEquivalentBasis::Calibration(id) => {
+                    format!("\"calibration_id\":{}", json_string(id.as_str()))
+                }
+                crate::report::WindowEquivalentBasis::RateCardEstimate { rate_card_ids } => {
+                    format!(
+                        "\"basis\":{{\"kind\":\"rate_card_estimate\",\"rate_card_ids\":[{}]}},\"methods\":[{}]",
+                        rate_card_ids
+                            .iter()
+                            .map(i64::to_string)
+                            .collect::<Vec<_>>()
+                            .join(","),
+                        value
+                            .quality
+                            .methods()
+                            .iter()
+                            .map(|method| json_string(method.as_str()))
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    )
+                }
+            };
             format!(
-                "{{{interval},\"calibration_id\":{},\"coverage\":{},\"evidence_quality\":{},\"provenance\":{}}}",
-                json_string(value.calibration_id.as_str()),
+                "{{{interval},{basis},\"coverage\":{},\"evidence_quality\":{},\"provenance\":{}}}",
                 json_string(coverage_name(&value.coverage)),
                 json_string(quality_name(&value.quality)),
                 provenance_json(&value.provenance),
@@ -1230,11 +1287,13 @@ pub fn task_report_json_with_explain(
         .map(|generation| generation.get().to_string())
         .unwrap_or_else(|| "null".to_string());
     let mut body = format!(
-        "\"ingestion_generation\":{ingestion_generation},\"task_id\":{},\"task_kind\":{},{},\"credits\":{},\"sessions\":[{sessions}]",
+        "\"ingestion_generation\":{ingestion_generation},\"task_id\":{},\"task_kind\":{},{},\"credits\":{},\"unresolved_claims\":{},\"ambiguous_claims\":{},\"sessions\":[{sessions}]",
         json_string(report.task_id.as_str()),
         task_kind_json(&report.task_kind),
         usage_vector_json(&report.usage),
         credits_json(&report.credits),
+        report.claim_resolution.unresolved,
+        report.claim_resolution.ambiguous,
     );
     if explain != ExplainMode::Off {
         body.push_str(&format!(
@@ -1260,7 +1319,7 @@ pub fn validate_task_report_json(json_str: &str) -> Result<ParsedEnvelope, JsonC
             field: "root",
             message: "expected object".to_string(),
         })?;
-    const KNOWN_TASK_REPORT_KEYS: [&str; 15] = [
+    const KNOWN_TASK_REPORT_KEYS: [&str; 17] = [
         "schema",
         "command",
         "run",
@@ -1275,6 +1334,8 @@ pub fn validate_task_report_json(json_str: &str) -> Result<ParsedEnvelope, JsonC
         "coverage",
         "evidence_quality",
         "credits",
+        "unresolved_claims",
+        "ambiguous_claims",
         "sessions",
     ];
     for key in obj.keys() {
@@ -1402,14 +1463,41 @@ pub fn validate_task_overhead_json(json_str: &str) -> Result<ParsedEnvelope, Jso
 }
 
 /// The task ingest summary under the envelope: events ingested, quarantined
-/// and unchanged.
+/// and unchanged, plus one entry per configured tracker naming where its
+/// counts came from (`aub-y5q9`). A failed tracker contributes no counts and
+/// carries its error instead, so a failure is never rendered as a zero.
 pub fn task_ingest_json(
     summary: &TaskIngestReport,
     run: RunId,
     metadata: ReportMetadata,
 ) -> String {
+    let trackers = summary
+        .trackers
+        .iter()
+        .map(|tracker| match &tracker.outcome {
+            TaskIngestTrackerOutcome::Ingested {
+                events_inserted,
+                events_already_present,
+                quarantines_inserted,
+                quarantines_already_present,
+            } => format!(
+                "{{\"name\":{},\"events_inserted\":{},\"events_already_present\":{},\"quarantines_inserted\":{},\"quarantines_already_present\":{}}}",
+                json_string(&tracker.name),
+                events_inserted,
+                events_already_present,
+                quarantines_inserted,
+                quarantines_already_present,
+            ),
+            TaskIngestTrackerOutcome::Failed(reason) => format!(
+                "{{\"name\":{},\"error\":{}}}",
+                json_string(&tracker.name),
+                json_string(reason),
+            ),
+        })
+        .collect::<Vec<_>>()
+        .join(",");
     let body = format!(
-        "\"events_inserted\":{},\"events_already_present\":{},\"quarantines_inserted\":{},\"quarantines_already_present\":{}",
+        "\"events_inserted\":{},\"events_already_present\":{},\"quarantines_inserted\":{},\"quarantines_already_present\":{},\"trackers\":[{trackers}]",
         summary.events_inserted,
         summary.events_already_present,
         summary.quarantines_inserted,
@@ -1433,7 +1521,7 @@ pub fn validate_task_ingest_json(json_str: &str) -> Result<ParsedEnvelope, JsonC
             field: "root",
             message: "expected object".to_string(),
         })?;
-    const KNOWN_TASK_INGEST_KEYS: [&str; 10] = [
+    const KNOWN_TASK_INGEST_KEYS: [&str; 11] = [
         "schema",
         "command",
         "run",
@@ -1444,6 +1532,7 @@ pub fn validate_task_ingest_json(json_str: &str) -> Result<ParsedEnvelope, JsonC
         "events_already_present",
         "quarantines_inserted",
         "quarantines_already_present",
+        "trackers",
     ];
     for key in obj.keys() {
         if !KNOWN_TASK_INGEST_KEYS.contains(&key.as_str()) {
@@ -1455,12 +1544,89 @@ pub fn validate_task_ingest_json(json_str: &str) -> Result<ParsedEnvelope, JsonC
         "events_already_present",
         "quarantines_inserted",
         "quarantines_already_present",
+        "trackers",
     ] {
         if !obj.contains_key(required) {
             return Err(JsonContractError::MissingField(required));
         }
     }
+    let trackers = obj
+        .get("trackers")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| JsonContractError::InvalidFormat {
+            field: "trackers",
+            message: "expected array".to_string(),
+        })?;
+    if trackers.is_empty() {
+        return Err(JsonContractError::InvalidFormat {
+            field: "trackers",
+            message: "expected at least one tracker entry".to_string(),
+        });
+    }
+    for entry in trackers {
+        validate_task_ingest_tracker_entry(entry)?;
+    }
     Ok(parsed)
+}
+
+/// One `trackers[]` entry: a name plus either the four ingested counts or an
+/// error, never both. A failed tracker must say why; an ingested one must
+/// carry its own counts rather than leaning on the envelope's totals.
+fn validate_task_ingest_tracker_entry(entry: &serde_json::Value) -> Result<(), JsonContractError> {
+    let entry = entry
+        .as_object()
+        .ok_or_else(|| JsonContractError::InvalidFormat {
+            field: "trackers[]",
+            message: "expected object".to_string(),
+        })?;
+    const KNOWN_TRACKER_ENTRY_KEYS: [&str; 6] = [
+        "name",
+        "error",
+        "events_inserted",
+        "events_already_present",
+        "quarantines_inserted",
+        "quarantines_already_present",
+    ];
+    for key in entry.keys() {
+        if !KNOWN_TRACKER_ENTRY_KEYS.contains(&key.as_str()) {
+            return Err(JsonContractError::UnexpectedField(key.clone()));
+        }
+    }
+    match entry.get("name") {
+        Some(serde_json::Value::String(name)) if !name.is_empty() => {}
+        _ => {
+            return Err(JsonContractError::InvalidFormat {
+                field: "trackers[].name",
+                message: "expected a non-empty string".to_string(),
+            });
+        }
+    }
+    let counts_present = [
+        "events_inserted",
+        "events_already_present",
+        "quarantines_inserted",
+        "quarantines_already_present",
+    ]
+    .iter()
+    .all(|key| matches!(entry.get(*key), Some(serde_json::Value::Number(_))));
+    let counts_absent = [
+        "events_inserted",
+        "events_already_present",
+        "quarantines_inserted",
+        "quarantines_already_present",
+    ]
+    .iter()
+    .all(|key| entry.get(*key).is_none());
+    let error_present =
+        matches!(entry.get("error"), Some(serde_json::Value::String(error)) if !error.is_empty());
+    if !((error_present && counts_absent) || (!error_present && counts_present)) {
+        return Err(JsonContractError::InvalidFormat {
+            field: "trackers[]",
+            message: "expected an error or the four ingested counts, never both and neither"
+                .to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// The inner fields of a serialized object, for splicing one object's members into
@@ -1865,6 +2031,7 @@ pub fn doctor_report_json(report: &crate::doctor::DoctorReport, run: RunId) -> S
             match &outcome.status {
                 crate::doctor::CheckStatus::Fail(reason)
                 | crate::doctor::CheckStatus::Warn(reason)
+                | crate::doctor::CheckStatus::Info(reason)
                 | crate::doctor::CheckStatus::NotApplicable(reason)
                 | crate::doctor::CheckStatus::PassWithDetail(reason) => {
                     fields.push_str(&format!(",\"reason\":{}", json_string(reason)));
@@ -1880,10 +2047,11 @@ pub fn doctor_report_json(report: &crate::doctor::DoctorReport, run: RunId) -> S
         .join(",");
 
     let mut body = format!(
-        "\"check\":\"registry\",\"checks\":[{checks_json}],\"passed\":{},\"failed\":{},\"warned\":{},\"not_applicable\":{},\"not_yet_available\":{}",
+        "\"check\":\"registry\",\"checks\":[{checks_json}],\"passed\":{},\"failed\":{},\"warned\":{},\"informational\":{},\"not_applicable\":{},\"not_yet_available\":{}",
         report.passed(),
         report.failed(),
         report.warned(),
+        report.informational(),
         report.not_applicable(),
         report.not_yet_available(),
     );
@@ -1975,13 +2143,18 @@ pub fn clear_diagnostics_json(
 }
 
 /// Serializes a can-run report under the JSON envelope.
-pub fn can_run_json(report: &CanRunReport, run: RunId) -> String {
-    can_run_json_with_explain(report, run, ExplainMode::Off)
+pub fn can_run_json(
+    report: &CanRunReport,
+    history_group: crate::report::can_run_evidence::TaskHistoryGroup,
+    run: RunId,
+) -> String {
+    can_run_json_with_explain(report, history_group, run, ExplainMode::Off)
 }
 
 /// Serializes a can-run report under the JSON envelope, optionally including explain provenance.
 pub fn can_run_json_with_explain(
     report: &CanRunReport,
+    history_group: crate::report::can_run_evidence::TaskHistoryGroup,
     run: RunId,
     explain: ExplainMode,
 ) -> String {
@@ -2008,11 +2181,29 @@ pub fn can_run_json_with_explain(
                         Some(ts) => json_string(&format_time_hh_mm(ts)),
                         None => "null".to_string(),
                     };
+                    // A calibrated window keeps the field it always had; an
+                    // estimated one carries `basis` and `evidence_quality`
+                    // instead, so neither can be read as the other by a
+                    // consumer that checks only one field (`aub-8vpc`).
+                    let basis = match &w.basis {
+                        crate::report::can_run::CanRunWindowBasis::Calibration(id) => {
+                            format!("\"calibration_id\":{}", json_string(id))
+                        }
+                        crate::report::can_run::CanRunWindowBasis::RateCardEstimate {
+                            rate_card_ids,
+                        } => format!(
+                            "\"basis\":{{\"kind\":\"rate_card_estimate\",\"rate_card_ids\":[{}]}},\"evidence_quality\":\"estimated\"",
+                            rate_card_ids
+                                .iter()
+                                .map(i64::to_string)
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        ),
+                    };
                     format!(
-                        "{{\"semantic_key\":{},\"remaining_fraction_ppm\":{},\"calibration_id\":{},\"headroom\":{},\"resets_at\":{}}}",
+                        "{{\"semantic_key\":{},\"remaining_fraction_ppm\":{},{basis},\"headroom\":{},\"resets_at\":{}}}",
                         json_string(w.semantic_key.as_str()),
                         w.remaining_fraction_ppm,
-                        json_string(&w.calibration_id),
                         interval_json(&w.headroom),
                         resets_str
                     )
@@ -2109,13 +2300,20 @@ pub fn can_run_json_with_explain(
     };
 
     let mut body = format!(
-        "\"task_kind\":{},\"account\":{},\"model\":{},\"limiting_window\":{},\"outcome\":{},\"provenance\":{}",
+        "\"task_kind\":{},\"bead_id\":{},\"account\":{},\"model\":{},\"limiting_window\":{},\"outcome\":{},\"provenance\":{},\"history_group\":{},\"history_level\":{}",
         json_string(&report.task_kind),
+        report
+            .task_bead
+            .as_deref()
+            .map(json_string)
+            .unwrap_or_else(|| "null".to_string()),
         json_string(&report.account),
         json_string(&report.model),
         limiting_window_json,
         outcome_json,
-        provenance_part
+        provenance_part,
+        can_run_history_group_json(history_group),
+        json_string(history_group.level()),
     );
 
     if explain != ExplainMode::Off {
@@ -2126,6 +2324,64 @@ pub fn can_run_json_with_explain(
     }
 
     JsonEnvelope::new("can-run", run, report.metadata.clone()).to_json_with(&body)
+}
+
+fn can_run_history_group_json(group: crate::report::can_run_evidence::TaskHistoryGroup) -> String {
+    use crate::report::can_run_evidence::TaskHistoryGroup;
+    match group {
+        TaskHistoryGroup::Cell {
+            breadth,
+            verify,
+            spec,
+        } => format!(
+            "{{\"breadth\":{},\"verify\":{},\"spec\":{},\"critical\":false}}",
+            json_string(breadth.as_str()),
+            json_string(verify.as_str()),
+            json_string(spec.as_str()),
+        ),
+        TaskHistoryGroup::Critical => "{\"critical\":true}".to_owned(),
+        TaskHistoryGroup::BreadthCritical { breadth, critical } => format!(
+            "{{\"breadth\":{},\"critical\":{critical}}}",
+            json_string(breadth.as_str()),
+        ),
+        TaskHistoryGroup::AllTasks => "{}".to_owned(),
+    }
+}
+
+fn validate_can_run_history_group(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), JsonContractError> {
+    let group = &obj["history_group"];
+    let valid = match obj["history_level"].as_str() {
+        Some("cell") if group["critical"] == true => {
+            group.as_object().is_some_and(|key| key.len() == 1)
+        }
+        Some("cell") => {
+            group.as_object().is_some_and(|key| key.len() == 4)
+                && matches!(group["breadth"].as_str(), Some("sm" | "l"))
+                && matches!(
+                    group["verify"].as_str(),
+                    Some("local" | "gate" | "external")
+                )
+                && matches!(group["spec"].as_str(), Some("closed" | "open"))
+                && group["critical"] == false
+        }
+        Some("breadth_critical") => {
+            group.as_object().is_some_and(|key| key.len() == 2)
+                && matches!(group["breadth"].as_str(), Some("sm" | "l"))
+                && group["critical"].is_boolean()
+        }
+        Some("all_tasks") => group.as_object().is_some_and(|key| key.is_empty()),
+        _ => false,
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(JsonContractError::InvalidFormat {
+            field: "history_group",
+            message: "expected a routing group matching history_level".to_owned(),
+        })
+    }
 }
 
 /// Validates a serialized can-run report against its contract.
@@ -2144,7 +2400,7 @@ pub fn validate_can_run_report_json(json_str: &str) -> Result<ParsedEnvelope, Js
             message: "expected object".to_string(),
         })?;
 
-    const KNOWN_CAN_RUN_KEYS: [&str; 14] = [
+    const KNOWN_CAN_RUN_KEYS: [&str; 17] = [
         "schema",
         "command",
         "run",
@@ -2153,6 +2409,9 @@ pub fn validate_can_run_report_json(json_str: &str) -> Result<ParsedEnvelope, Js
         "ledger_generation",
         "ingestion_generation",
         "task_kind",
+        "bead_id",
+        "history_group",
+        "history_level",
         "account",
         "model",
         "limiting_window",
@@ -2167,10 +2426,30 @@ pub fn validate_can_run_report_json(json_str: &str) -> Result<ParsedEnvelope, Js
         }
     }
 
-    for required in ["task_kind", "account", "model", "outcome", "provenance"] {
+    for required in [
+        "task_kind",
+        "history_group",
+        "history_level",
+        "account",
+        "model",
+        "outcome",
+        "provenance",
+    ] {
         if !obj.contains_key(required) {
             return Err(JsonContractError::MissingField(required));
         }
+    }
+
+    validate_can_run_history_group(obj)?;
+
+    if let Some(bead_id) = obj.get("bead_id")
+        && !bead_id.is_string()
+        && !bead_id.is_null()
+    {
+        return Err(JsonContractError::InvalidFormat {
+            field: "bead_id",
+            message: "expected a qualified bead id string or null".to_string(),
+        });
     }
 
     let outcome_obj = obj
@@ -2344,6 +2623,105 @@ fn calibrate_show_entry_json(entry: &crate::report::CalibrateShowEntry) -> Strin
     )
 }
 
+/// Serializes the fields every report shares for a per-kind result. The body
+/// carries `"coefficient_shape":"per_kind"` so a reader can tell it from a
+/// scalar result without inferring the shape from which keys are absent.
+fn calibrate_per_kind_result_fields(result: &crate::report::CalibratePerKindResultView) -> String {
+    let coefficients = result
+        .coefficients
+        .iter()
+        .map(|c| {
+            format!(
+                "{{\"token_kind\":{},\"estimate\":{},\"std_error\":{},\"interval\":{{\"lower\":{},\"upper\":{},\"unit\":{}}}}}",
+                json_string(&c.kind_label),
+                quantity_json(
+                    &c.estimate_micro_ppm_per_token.to_string(),
+                    "micro_ppm_per_token"
+                ),
+                quantity_json(
+                    &c.std_error_micro_ppm_per_token.to_string(),
+                    "micro_ppm_per_token"
+                ),
+                json_string(&c.interval_low_micro_ppm_per_token.to_string()),
+                json_string(&c.interval_high_micro_ppm_per_token.to_string()),
+                json_string("micro_ppm_per_token")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "\"calibration_id\":{},\"coefficient_shape\":\"per_kind\",\"candidate_id\":{},\"experiment_id\":{},\"provider\":{},\"plan_tier\":{},\"window_semantic_key\":{},\"coefficients\":[{}],\"condition_number\":{},\"condition_number_threshold\":{},\"fit_residual\":{},\"held_out_residual\":{},\"validation_observations\":{},\"sample_count\":{},\"statistical_method\":{},\"statistical_parameters\":{},\"phase_design\":{},\"validation_method\":{},\"validation_version\":{},\"inputs_digest\":{},\"inputs_count\":{},\"fitting_evidence_digest\":{},\"validation_evidence_digest\":{},\"fit_timestamp_nanos\":{},\"activation_policy_version\":{},\"fitter_version\":{},\"source_revision\":{}",
+        json_string(&result.calibration_id),
+        json_string(&result.candidate_id),
+        json_string(&result.experiment_id),
+        json_string(&result.provider),
+        json_string(&result.plan_tier),
+        json_string(&result.window_semantic_key),
+        coefficients,
+        quantity_json(&result.condition_number_micros.to_string(), "micros"),
+        quantity_json(
+            &result.condition_number_threshold_micros.to_string(),
+            "micros"
+        ),
+        quantity_json(&result.fit_residual_ppm.to_string(), "ppm"),
+        quantity_json(&result.held_out_residual_ppm.to_string(), "ppm"),
+        result.validation_observations,
+        result.sample_count,
+        json_string(&result.statistical_method),
+        json_string(&result.statistical_parameters),
+        json_string(&result.phase_design),
+        json_string(&result.validation_method),
+        json_string(&result.validation_version),
+        json_string(&result.inputs_digest_hex),
+        result.inputs_count,
+        json_string(&result.fitting_evidence_digest_hex),
+        json_string(&result.validation_evidence_digest_hex),
+        result.fit_timestamp_nanos,
+        json_string(&result.activation_policy_version),
+        json_string(&result.aub_version),
+        json_string(&result.source_revision)
+    )
+}
+
+fn calibrate_lifecycle_events_json(
+    events: &[crate::report::CalibrateLifecycleEventView],
+) -> String {
+    events
+        .iter()
+        .map(|event| {
+            let supersedes = match &event.supersedes {
+                Some(id) => json_string(id),
+                None => "null".to_string(),
+            };
+            format!(
+                "{{\"kind\":{},\"event_at_nanos\":{},\"actor\":{},\"activation_policy_version\":{},\"supersedes\":{}}}",
+                json_string(&event.kind_label),
+                event.event_at_nanos,
+                json_string(&event.actor),
+                json_string(&event.activation_policy_version),
+                supersedes
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn calibrate_per_kind_entries_json(entries: &[crate::report::CalibratePerKindEntry]) -> String {
+    entries
+        .iter()
+        .map(|entry| {
+            format!(
+                "{{{},\"health\":{},\"is_active\":{},\"events\":[{}]}}",
+                calibrate_per_kind_result_fields(&entry.result),
+                json_string(&entry.health_label),
+                entry.is_active,
+                calibrate_lifecycle_events_json(&entry.events)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// Serializes a `calibrate show` report under the JSON envelope.
 pub fn calibrate_show_json(report: &crate::report::CalibrateShowReport, run: RunId) -> String {
     let entries = report
@@ -2352,7 +2730,10 @@ pub fn calibrate_show_json(report: &crate::report::CalibrateShowReport, run: Run
         .map(calibrate_show_entry_json)
         .collect::<Vec<_>>()
         .join(",");
-    let body = format!("\"entries\":[{entries}]");
+    let body = format!(
+        "\"entries\":[{entries}],\"per_kind_entries\":[{}]",
+        calibrate_per_kind_entries_json(&report.per_kind_entries)
+    );
     JsonEnvelope::new("calibrate-show", run, report.metadata.clone()).to_json_with(&body)
 }
 
@@ -2365,25 +2746,7 @@ pub fn calibrate_history_json(
         .entries
         .iter()
         .map(|entry| {
-            let events = entry
-                .events
-                .iter()
-                .map(|event| {
-                    let supersedes = match &event.supersedes {
-                        Some(id) => json_string(id),
-                        None => "null".to_string(),
-                    };
-                    format!(
-                        "{{\"kind\":{},\"event_at_nanos\":{},\"actor\":{},\"activation_policy_version\":{},\"supersedes\":{}}}",
-                        json_string(&event.kind_label),
-                        event.event_at_nanos,
-                        json_string(&event.actor),
-                        json_string(&event.activation_policy_version),
-                        supersedes
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(",");
+            let events = calibrate_lifecycle_events_json(&entry.events);
             format!(
                 "{{\"calibration_id\":{},\"provider\":{},\"window_semantic_key\":{},\"plan_tier\":{},\"fitted\":{},\"fit_residual\":{},\"uncertainty\":{{\"lower\":{},\"upper\":{},\"unit\":{}}},\"fit_timestamp_nanos\":{},\"health\":{},\"events\":[{}]}}",
                 json_string(&entry.calibration_id),
@@ -2405,7 +2768,10 @@ pub fn calibrate_history_json(
         })
         .collect::<Vec<_>>()
         .join(",");
-    let body = format!("\"entries\":[{entries}]");
+    let body = format!(
+        "\"entries\":[{entries}],\"per_kind_entries\":[{}]",
+        calibrate_per_kind_entries_json(&report.per_kind_entries)
+    );
     JsonEnvelope::new("calibrate-history", run, report.metadata.clone()).to_json_with(&body)
 }
 
@@ -2482,6 +2848,40 @@ pub fn calibrate_promote_json(
         json_string("micros_per_point")
     );
     JsonEnvelope::new("calibrate-promote", run, report.metadata.clone()).to_json_with(&body)
+}
+
+/// Serializes a `calibrate promote` report for a joint candidate.
+pub fn calibrate_per_kind_promote_json(
+    report: &crate::report::CalibratePerKindPromoteReport,
+    run: RunId,
+) -> String {
+    let body = format!(
+        "{},\"activated\":false",
+        calibrate_per_kind_result_fields(&report.result)
+    );
+    JsonEnvelope::new("calibrate-promote", run, report.metadata.clone()).to_json_with(&body)
+}
+
+/// Serializes a `calibrate activate` report for a per-kind result.
+pub fn calibrate_per_kind_activate_json(
+    report: &crate::report::CalibratePerKindActivateReport,
+    run: RunId,
+) -> String {
+    let supersedes = match &report.supersedes {
+        Some(id) => json_string(id),
+        None => "null".to_string(),
+    };
+    // The activation policy version is the result's own: the gate refuses any
+    // other, so the shared fields already carry it and a second key would
+    // duplicate it.
+    let body = format!(
+        "{},\"supersedes\":{},\"actor\":{},\"event_at_nanos\":{}",
+        calibrate_per_kind_result_fields(&report.result),
+        supersedes,
+        json_string(&report.actor),
+        report.event_at_nanos
+    );
+    JsonEnvelope::new("calibrate-activate", run, report.metadata.clone()).to_json_with(&body)
 }
 
 /// Serializes a `calibrate activate` report under the JSON envelope.
@@ -2675,7 +3075,7 @@ fn window_scope_label(scope: &WindowScope) -> String {
 /// context the reading was computed under, when it was computed from a
 /// projection. The scopes the reading included are always named, so a
 /// consumer can see which windows the number is the minimum over.
-fn status_account_json(account: &crate::report::MeterAccount) -> String {
+fn status_account_json(account: &crate::report::MeterAccount, now: UtcTimestamp) -> String {
     let mut fields = vec![format!(
         "\"account\":{}",
         json_string(account.account.as_str())
@@ -2742,7 +3142,7 @@ fn status_account_json(account: &crate::report::MeterAccount) -> String {
     // Every quota window behind the reading, not only the limiting one (schema
     // v3). Carried only when a successful observation stood behind the reading,
     // by the field's absence otherwise, the same convention `included_scopes`
-    // uses. `aub now` builds no window list, so its document is unchanged.
+    // uses.
     if !account.windows.is_empty() {
         let windows = account
             .windows
@@ -2752,7 +3152,9 @@ fn status_account_json(account: &crate::report::MeterAccount) -> String {
             .join(",");
         fields.push(format!("\"windows\":[{windows}]"));
     }
-    format!("{{{}}}", fields.join(","))
+    // The per-account selection signal (aub-vkv7), closed beside this file so
+    // this module stays under its size ceiling.
+    super::selection_json::close_account_object(fields, account, now)
 }
 
 /// One `accounts[].windows[]` entry: the provider's stored inputs for the
@@ -3217,6 +3619,8 @@ mod tests {
                 observed_age: Some(MonotonicDuration::from_seconds(41)),
             },
             window_calibrations: calibrations,
+            per_kind_calibrations: BTreeMap::new(),
+            window_estimates: BTreeMap::new(),
             cost_model_missing_token_classes: Vec::new(),
             plan_tier_mismatch: None,
             task: TaskReferenceInput {
@@ -3246,7 +3650,8 @@ mod tests {
         let run = RunId::new(UtcTimestamp::from_unix_nanos(42));
 
         let ready_report = compose_can_run_report(inputs.clone());
-        let ready_json = can_run_json(&ready_report, run.clone());
+        let history_group = crate::report::can_run_evidence::TaskRoutingCell::default().group();
+        let ready_json = can_run_json(&ready_report, history_group, run.clone());
         validate_can_run_report_json(&ready_json).expect("ready report validates its own contract");
         let value: serde_json::Value =
             serde_json::from_str(&ready_json).expect("valid JSON expected");
@@ -3256,13 +3661,63 @@ mod tests {
         assert!(headroom.get("lower").is_some(), "{value}");
         assert!(headroom.get("upper").is_some(), "{value}");
         assert!(value["provenance"]["sources"].is_array(), "{value}");
+        let calibrated_window = &value["outcome"]["windows"][0];
+        assert_eq!(calibrated_window["calibration_id"], "17");
+        assert!(calibrated_window.get("basis").is_none(), "{value}");
+        assert!(
+            !crate::presentation::render::render_can_run_report(&ready_report)
+                .contains("(estimated)")
+        );
+
+        // The same window backed by rate cards instead (`aub-8vpc`): the JSON
+        // names the cards and the evidence quality in place of the calibration
+        // id, and the headroom line ends in the label.
+        let mut estimated_inputs = inputs.clone();
+        let calibration = estimated_inputs
+            .window_calibrations
+            .remove(&WindowSemanticKey::new("account:5h"))
+            .expect("the account window was calibrated above");
+        estimated_inputs.window_estimates.insert(
+            WindowSemanticKey::new("account:5h"),
+            crate::report::can_run::WindowEstimate::Available(
+                crate::report::can_run::WindowEstimateLookup {
+                    rate_card_ids: vec![3, 4],
+                    constraint: calibration.constraint,
+                },
+            ),
+        );
+        let estimated_report = compose_can_run_report(estimated_inputs);
+        let estimated_json = can_run_json(&estimated_report, history_group, run.clone());
+        validate_can_run_report_json(&estimated_json)
+            .expect("estimated report validates its own contract");
+        let estimated: serde_json::Value =
+            serde_json::from_str(&estimated_json).expect("valid JSON expected");
+        let estimated_window = &estimated["outcome"]["windows"][0];
+        assert_eq!(estimated_window["evidence_quality"], "estimated");
+        assert_eq!(
+            estimated_window["basis"],
+            serde_json::json!({"kind": "rate_card_estimate", "rate_card_ids": [3, 4]})
+        );
+        assert!(
+            estimated_window.get("calibration_id").is_none(),
+            "{estimated}"
+        );
+        let estimated_text = crate::presentation::render::render_can_run_report(&estimated_report);
+        let headroom_line = estimated_text
+            .lines()
+            .find(|line| line.contains("account:5h") && line.contains("headroom"))
+            .unwrap_or_else(|| panic!("no headroom line: {estimated_text}"));
+        assert!(
+            headroom_line.trim_end().ends_with("credits (estimated)"),
+            "{headroom_line}"
+        );
 
         let mut stale_inputs = inputs;
         stale_inputs.meter = CanRunMeterReadiness::Stale {
             reason: crate::domain::freshness::StaleReason::AgeExceeded,
         };
         let refused_report = compose_can_run_report(stale_inputs);
-        let refused_json = can_run_json(&refused_report, run);
+        let refused_json = can_run_json(&refused_report, history_group, run);
         validate_can_run_report_json(&refused_json)
             .expect("refused report validates its own contract");
         let refused_value: serde_json::Value =

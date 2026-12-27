@@ -23,6 +23,10 @@ declared_checks=(
     46-boundary-rules-selftest
     50-prose-guard
     55-coefficient-tombstone
+    56-migration-schema-pin
+    57-release-criteria-selftest
+    58-release-guard-selftest
+    59-shipped-migration-digest
     60-e2e
     65-synthetic-adapter-absent-from-release
     70-quantity-inventory
@@ -30,8 +34,10 @@ declared_checks=(
     78-pane-work-cycle
     80-batch-verify-close
     80-gate-coverage
+    81-guard-inventory-stamp
     82-identity-privacy-scan
     85-status-latency-budget
+    86-file-size-ratchet
 )
 
 declared_boundary_rules=(
@@ -73,6 +79,7 @@ agents_doc_names=(
     "78-pane-work-cycle:pane work cycle"
     "80-batch-verify-close:batch-verify close"
     "80-gate-coverage:gate coverage"
+    "86-file-size-ratchet:file size ratchet"
 )
 
 check_gate_coverage() {
